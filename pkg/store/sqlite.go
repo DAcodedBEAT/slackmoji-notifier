@@ -1,0 +1,195 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// migrations are applied in order. Append new entries; never edit or
+// reorder existing ones. The version column in app_version records the
+// highest migration applied.
+var migrations = []struct {
+	version int
+	sql     string
+}{
+	{
+		version: 1,
+		sql: `CREATE TABLE emojis (
+            name       TEXT    PRIMARY KEY,
+            known      INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );`,
+	},
+}
+
+const appVersionSchema = `
+CREATE TABLE IF NOT EXISTS app_version (
+    version    INTEGER PRIMARY KEY,
+    applied_at INTEGER NOT NULL
+);
+`
+
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+func NewSQLite(path string) (*SQLiteStore, error) {
+	resolved, err := resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
+		return nil, fmt.Errorf("create parent dir for %q: %w", resolved, err)
+	}
+
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)", resolved)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite at %q: %w", resolved, err)
+	}
+	// SQLite serializes writers; cap connections to avoid lock contention
+	// and the "database is locked" class of errors under concurrent use.
+	db.SetMaxOpenConns(1)
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite at %q: %w", resolved, err)
+	}
+	if err := migrate(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &SQLiteStore{db: db}, nil
+}
+
+func resolvePath(path string) (string, error) {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("expand %q: %w", path, err)
+		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, path[2:]), nil
+	}
+	return path, nil
+}
+
+func migrate(db *sql.DB) error {
+	if _, err := db.Exec(appVersionSchema); err != nil {
+		return fmt.Errorf("create app_version: %w", err)
+	}
+
+	var current int
+	if err := db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM app_version`).Scan(&current); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+
+	for _, m := range migrations {
+		if m.version <= current {
+			continue
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		}
+		if _, err := tx.Exec(m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("apply migration %d: %w", m.version, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO app_version(version, applied_at) VALUES(?, ?)`, m.version, time.Now().Unix()); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) MarkSeen(ctx context.Context, name string) (bool, error) {
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx, `
+        INSERT INTO emojis(name, known, updated_at) VALUES(?, 1, ?)
+        ON CONFLICT(name) DO UPDATE SET known=1, updated_at=excluded.updated_at
+        WHERE emojis.known=0
+    `, name, now)
+	if err != nil {
+		return false, fmt.Errorf("mark seen %q: %w", name, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// AbsorbSeen marks every name as known inside a single transaction so a
+// large bootstrap doesn't fsync once per emoji under WAL.
+func (s *SQLiteStore) AbsorbSeen(ctx context.Context, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("absorb seen: begin: %w", err)
+	}
+	// Rollback is a no-op after Commit; deferring it here catches any
+	// early return future maintainers might add without a manual rollback.
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+        INSERT INTO emojis(name, known, updated_at) VALUES(?, 1, ?)
+        ON CONFLICT(name) DO UPDATE SET known=1, updated_at=excluded.updated_at
+        WHERE emojis.known=0
+    `)
+	if err != nil {
+		return fmt.Errorf("absorb seen: prepare: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, name := range names {
+		if _, err := stmt.ExecContext(ctx, name, now); err != nil {
+			return fmt.Errorf("absorb seen %q: %w", name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("absorb seen: commit: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) MarkRemoved(ctx context.Context, name string) error {
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx, `
+        UPDATE emojis SET known=0, updated_at=? WHERE name=? AND known=1
+    `, now, name)
+	if err != nil {
+		return fmt.Errorf("mark removed %q: %w", name, err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) Unmark(ctx context.Context, name string) error {
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx, `
+        UPDATE emojis SET known=0, updated_at=? WHERE name=?
+    `, now, name)
+	if err != nil {
+		return fmt.Errorf("unmark %q: %w", name, err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) Close() error {
+	return s.db.Close()
+}
