@@ -110,6 +110,7 @@ Key configuration options:
     - `OPENAI_API_KEY`: Your OpenAI API Key
     - `OPENAI_MODEL`: The OpenAI model to use (e.g., `gpt-5-nano`).
     - `OPENAI_MAX_TOKENS`: Maximum tokens for OpenAI responses (default: 1024).
+    - `OPENAI_BASE_URL`: Override the OpenAI endpoint. Set to point at any OpenAI-compatible provider (Groq, DeepSeek, OpenRouter, Together, vLLM, LM Studio, etc.). Leave unset to use `https://api.openai.com/v1`.
     - `ANTHROPIC_API_KEY`: Your Anthropic API Key
     - `ANTHROPIC_MODEL`: The Anthropic model to use (e.g., `claude-3.5-haiku`).
     - `ANTHROPIC_MAX_TOKENS`: Maximum tokens for Anthropic responses (default: 1024).
@@ -118,6 +119,46 @@ Key configuration options:
     - `GOOGLEAI_MAX_TOKENS`: Maximum tokens for Google AI responses (default: 1024).
     - `OLLAMA_MODEL`: The Ollama model to use (e.g., `llama3.2:1b`).
     - `OLLAMA_BASE_URL`: The base URL for the Ollama API (e.g., `http://localhost:11434`).
+    - `SQLITE_PATH`: Optional path to a sqlite database for persisting "known emoji" state. When unset, an in-memory store is used and state is lost on restart (the bot will re-fire notifications for every emoji it sees after a restart). The parent directory is created automatically.
+    - `HEALTH_ADDR`: HTTP listen address for `/healthz` and `/readyz`. Empty disables the server. The application default is empty (opt-in) but the shipped Docker image sets `HEALTH_ADDR=":8080"` so `docker run` / helm work out of the box. Override to another port or empty to disable.
+
+### Health endpoints
+
+When `HEALTH_ADDR` is set, the bot serves two endpoints:
+
+- `GET /healthz` — always returns 200 while the process is running. Use as a k8s **liveness** probe. Do NOT gate this on Slack reachability; that would restart the pod during Slack outages.
+- `GET /readyz` — returns 200 when the Slack socket-mode connection is up, 503 otherwise. Use as a k8s **readiness** (and optionally **startup**) probe so k8s only routes traffic to a pod that can actually process events.
+
+### Reconciliation
+
+On startup, and on every subsequent socket reconnect, the bot calls Slack's `emoji.list` API and absorbs the current workspace emojis into the store without sending notifications. This closes two gaps:
+
+- **Cold start**: without reconciliation, replayed `emoji_changed` events for pre-existing emojis would fire "new emoji" notifications.
+- **Reconnect**: events dropped during a network outage are absorbed silently when the socket comes back, instead of flooding the channel.
+
+Reconciliation requires the `emoji:read` OAuth scope on the bot token. A missing scope is not fatal; it degrades to no reconciliation and is logged at WARN level.
+
+### Shutdown behavior
+
+On SIGTERM the bot drains in-flight work before exiting:
+
+- The event dispatcher stops accepting new events.
+- Any in-flight LLM+Slack notification runs to completion under a 30s per-event timeout.
+- Any in-flight `emoji.list` reconciliation aborts as soon as the shutdown context is cancelled, bounded by a 15-second drain in `cmd/listen`.
+
+For Kubernetes, set `terminationGracePeriodSeconds: 30` (or higher) so the pod isn't SIGKILL'd mid-drain. For Docker/Compose, the shipped `docker-compose.yml` sets `stop_grace_period: 30s`.
+
+### Persistence
+
+By default the bot keeps "known emoji" state in memory, so a restart
+re-notifies for every emoji it observes again. Set `SQLITE_PATH` to a
+writable file (e.g. `/data/slackmoji.db`) to persist state across
+restarts.
+
+In the helm chart, set `persistence.enabled=true` to provision a
+PersistentVolumeClaim, mount it, and wire `SQLITE_PATH` through to the
+container. State is **not** currently shared across replicas, so keep
+`replicaCount: 1` when persistence is enabled.
 
 For more configuration options, see the [values.yaml](./values.yaml) file.
 

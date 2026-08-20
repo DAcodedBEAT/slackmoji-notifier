@@ -29,6 +29,10 @@ llm:
   openai:
     model: "gpt-5-nano"
     maxTokens: 1024
+    # baseURL: override the OpenAI endpoint to target any
+    # OpenAI-compatible provider (Groq, DeepSeek, OpenRouter, Together,
+    # vLLM, LM Studio, etc.). Leave empty for api.openai.com.
+    baseURL: ""
   anthropic:
     model: "claude-haiku-4-5-20251001"
     maxTokens: 1024
@@ -53,6 +57,18 @@ secret:
   googleai:
     apiKey: ""
 
+# Persist "known emoji" state across restarts via sqlite.
+# When disabled, an in-memory store is used and state is lost on restart.
+# State is NOT shared across replicas; keep replicaCount: 1 when enabled.
+persistence:
+  enabled: false
+  # Path inside the container; the bot writes the sqlite file here.
+  path: /data/slackmoji.db
+  size: 100Mi
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+
 resources:
   limits:
     cpu: 100m
@@ -62,21 +78,17 @@ resources:
     memory: 128Mi
 
 livenessProbe:
-  exec:
-    command:
-      - /bin/sh
-      - -c
-      - kill -0 1
+  httpGet:
+    path: /healthz
+    port: health
   initialDelaySeconds: 5
   periodSeconds: 30
   failureThreshold: 3
 
 readinessProbe:
-  exec:
-    command:
-      - /bin/sh
-      - -c
-      - kill -0 1
+  httpGet:
+    path: /readyz
+    port: health
   initialDelaySeconds: 5
   periodSeconds: 10
   failureThreshold: 3
@@ -88,3 +100,9 @@ securityContext: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+# Grace period for pod termination. The notifier drains in-flight
+# emoji.list reconciliation and Slack sends on SIGTERM (bounded to
+# ~15s in-code); keeping this above that budget avoids SIGKILL
+# mid-drain.
+terminationGracePeriodSeconds: 30
