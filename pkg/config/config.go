@@ -20,7 +20,6 @@ const (
 	defaultAnthropicMaxTokens = 1024
 	defaultGoogleAIModel      = "gemini-2.5-flash-lite"
 	defaultGoogleAIMaxTokens  = 1024
-	defaultSlackLogOnly       = "false"
 )
 
 const defaultSystemPrompt = `
@@ -31,6 +30,16 @@ in colons so it can be properly formatted into a Slack emoji. For example, if th
 emoji name is "smile", the included string should be ":smile:". Don't use other emojis.
 `
 
+// APIProvider is the shared shape of the API-key-based LLM providers.
+// BaseURL is honored only by providers whose SDK accepts an override
+// (openai today); leave it empty to use the provider default.
+type APIProvider struct {
+	APIKey    string
+	Model     string
+	MaxTokens int
+	BaseURL   string
+}
+
 type Config struct {
 	Slack struct {
 		BotToken string
@@ -38,169 +47,139 @@ type Config struct {
 		Channel  string
 		LogOnly  bool
 	}
-	OpenAI struct {
-		APIKey    string
-		Model     string
-		MaxTokens int
-	}
-	Ollama struct {
+	OpenAI    APIProvider
+	Anthropic APIProvider
+	GoogleAI  APIProvider
+	Ollama    struct {
 		Model   string
 		BaseURL string
 	}
-	Anthropic struct {
-		APIKey    string
-		Model     string
-		MaxTokens int
-	}
-	GoogleAI struct {
-		APIKey    string
-		Model     string
-		MaxTokens int
-	}
 	LLMProvider  string
 	SystemPrompt string
+	SQLitePath   string
+	// HealthAddr is the listen address for the /healthz and /readyz HTTP
+	// endpoints (e.g. ":8080"). Empty disables the health server.
+	HealthAddr string
 }
 
 func New() *Config {
-	config := &Config{}
+	c := &Config{}
 
-	log.Debug().Msg("setting Slack configuration")
-	config.Slack.BotToken = os.Getenv("SLACK_BOT_TOKEN")
-	config.Slack.AppToken = os.Getenv("SLACK_APP_TOKEN")
-	config.Slack.Channel = os.Getenv("SLACK_CHANNEL")
-	logOnlyValue := os.Getenv("SLACK_LOG_ONLY")
-	if logOnlyValue == "" {
-		logOnlyValue = defaultSlackLogOnly
-	}
-	logOnly, err := strconv.ParseBool(logOnlyValue)
-	if err != nil {
-		log.Warn().Err(err).Str("SLACK_LOG_ONLY", logOnlyValue).Msg("failed to parse SLACK_LOG_ONLY, defaulting to false")
-	}
-	if logOnly {
+	c.Slack.BotToken = os.Getenv("SLACK_BOT_TOKEN")
+	c.Slack.AppToken = os.Getenv("SLACK_APP_TOKEN")
+	c.Slack.Channel = os.Getenv("SLACK_CHANNEL")
+	c.Slack.LogOnly = envBool("SLACK_LOG_ONLY", false)
+	if c.Slack.LogOnly {
 		log.Info().Msg("SLACK_LOG_ONLY enabled: messages will be logged but not sent to Slack")
 	}
-	config.Slack.LogOnly = logOnly
 
-	log.Debug().Msg("setting LLM configuration")
-	config.LLMProvider = getStringEnvOrDefault("LLM_PROVIDER", defaultLLMProvider)
-	config.SystemPrompt = strings.TrimSpace(getStringEnvOrDefault("LLM_SYSTEM_PROMPT", defaultSystemPrompt))
+	c.SQLitePath = os.Getenv("SQLITE_PATH")
+	c.HealthAddr = os.Getenv("HEALTH_ADDR")
 
-	switch config.LLMProvider {
+	c.LLMProvider = envString("LLM_PROVIDER", defaultLLMProvider)
+	c.SystemPrompt = strings.TrimSpace(envString("LLM_SYSTEM_PROMPT", defaultSystemPrompt))
+
+	switch c.LLMProvider {
 	case "openai":
-		setOpenAIConfig(config)
-	case "ollama":
-		config.Ollama.Model = os.Getenv("OLLAMA_MODEL")
-		if config.Ollama.Model == "" {
-			log.Info().Str("OLLAMA_MODEL", defaultOllamaModel).Msg("Ollama Model not set, using default")
-			config.Ollama.Model = defaultOllamaModel
-		}
-		config.Ollama.BaseURL = os.Getenv("OLLAMA_BASE_URL")
-		if config.Ollama.BaseURL == "" {
-			log.Info().Str("OLLAMA_BASE_URL", defaultOllamaBaseURL).Msg("Ollama BaseURL not set, using default")
-			config.Ollama.BaseURL = defaultOllamaBaseURL
-		}
-		log.Info().Str("model", config.Ollama.Model).Str("baseURL", config.Ollama.BaseURL).Msg("using Ollama model")
+		c.OpenAI = loadAPIProvider("OPENAI", defaultOpenAIModel, defaultOpenAIMaxTokens)
 	case "anthropic":
-		setAnthropicConfig(config)
+		c.Anthropic = loadAPIProvider("ANTHROPIC", defaultAnthropicModel, defaultAnthropicMaxTokens)
 	case "googleai":
-		setGoogleAIConfig(config)
-	default:
-		log.Warn().Str("LLM_PROVIDER", defaultLLMProvider).Msgf("unsupported LLM_PROVIDER: %s, using default", config.LLMProvider)
-		config.LLMProvider = defaultLLMProvider
-		setOpenAIConfig(config)
+		c.GoogleAI = loadAPIProvider("GOOGLEAI", defaultGoogleAIModel, defaultGoogleAIMaxTokens)
+	case "ollama":
+		c.Ollama.Model = envString("OLLAMA_MODEL", defaultOllamaModel)
+		c.Ollama.BaseURL = envString("OLLAMA_BASE_URL", defaultOllamaBaseURL)
+		log.Info().Str("provider", "ollama").Str("model", c.Ollama.Model).Str("baseURL", c.Ollama.BaseURL).Msg("configured")
 	}
+	// Unknown providers fall through unchanged; Validate() surfaces them
+	// as an error rather than silently rewriting to the default.
 
-	return config
+	return c
 }
 
-func setOpenAIConfig(config *Config) {
-	config.OpenAI.APIKey = os.Getenv("OPENAI_API_KEY")
-	config.OpenAI.Model = getStringEnvOrDefault("OPENAI_MODEL", defaultOpenAIModel)
-	config.OpenAI.MaxTokens = getIntEnvOrDefault("OPENAI_MAX_TOKENS", defaultOpenAIMaxTokens)
-	log.Info().Str("model", config.OpenAI.Model).Msg("using OpenAI model")
+func loadAPIProvider(prefix, defaultModel string, defaultMax int) APIProvider {
+	p := APIProvider{
+		APIKey:    os.Getenv(prefix + "_API_KEY"),
+		Model:     envString(prefix+"_MODEL", defaultModel),
+		MaxTokens: envInt(prefix+"_MAX_TOKENS", defaultMax),
+		BaseURL:   os.Getenv(prefix + "_BASE_URL"),
+	}
+	ev := log.Info().Str("provider", strings.ToLower(prefix)).Str("model", p.Model)
+	if p.BaseURL != "" {
+		ev = ev.Str("baseURL", p.BaseURL)
+	}
+	ev.Msg("configured")
+	return p
 }
 
-func getStringEnvOrDefault(envVar, defaultValue string) string {
-	value := os.Getenv(envVar)
-	if value == "" {
-		log.Info().Str(envVar, defaultValue).Msg("environment variable not set, using default")
-		return defaultValue
+func envString(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
 	}
-	return value
+	log.Debug().Str(key, def).Msg("environment variable not set, using default")
+	return def
 }
 
-func getIntEnvOrDefault(envVar string, defaultValue int) int {
-	valueStr := os.Getenv(envVar)
-	if valueStr == "" {
-		log.Info().Int(envVar, defaultValue).Msg("environment variable not set, using default")
-		return defaultValue
+func envInt(key string, def int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		log.Debug().Int(key, def).Msg("environment variable not set, using default")
+		return def
 	}
-
-	parsedValue, err := strconv.Atoi(valueStr)
+	v, err := strconv.Atoi(raw)
 	if err != nil {
-		log.Warn().Err(err).Str(envVar, valueStr).Int("default", defaultValue).Msg("error parsing environment variable, using default")
-		return defaultValue
+		log.Warn().Err(err).Str(key, raw).Int("default", def).Msg("failed to parse environment variable; using default")
+		return def
 	}
-
-	return parsedValue
+	return v
 }
 
-func setAnthropicConfig(config *Config) {
-	config.Anthropic.APIKey = os.Getenv("ANTHROPIC_API_KEY")
-	config.Anthropic.Model = getStringEnvOrDefault("ANTHROPIC_MODEL", defaultAnthropicModel)
-	config.Anthropic.MaxTokens = getIntEnvOrDefault("ANTHROPIC_MAX_TOKENS", defaultAnthropicMaxTokens)
-	log.Info().Str("model", config.Anthropic.Model).Msg("using Anthropic model")
-}
-
-func setGoogleAIConfig(config *Config) {
-	config.GoogleAI.APIKey = os.Getenv("GOOGLEAI_API_KEY")
-	config.GoogleAI.Model = getStringEnvOrDefault("GOOGLEAI_MODEL", defaultGoogleAIModel)
-	config.GoogleAI.MaxTokens = getIntEnvOrDefault("GOOGLEAI_MAX_TOKENS", defaultGoogleAIMaxTokens)
-	log.Info().Str("model", config.GoogleAI.Model).Msg("using GoogleAI model")
+func envBool(key string, def bool) bool {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		log.Warn().Err(err).Str(key, raw).Bool("default", def).Msg("failed to parse environment variable; using default")
+		return def
+	}
+	return v
 }
 
 func (c *Config) Validate() error {
 	if c.Slack.BotToken == "" {
-		log.Error().Msg("SLACK_BOT_TOKEN is not set")
 		return errors.New("SLACK_BOT_TOKEN is not set")
 	}
 	if c.Slack.AppToken == "" {
-		log.Error().Msg("SLACK_APP_TOKEN is not set")
 		return errors.New("SLACK_APP_TOKEN is not set")
 	}
 	if c.Slack.Channel == "" {
-		log.Error().Msg("SLACK_CHANNEL is not set")
 		return errors.New("SLACK_CHANNEL is not set")
 	}
 
 	switch c.LLMProvider {
 	case "openai":
-		if c.OpenAI.APIKey == "" {
-			log.Error().Msg("OPENAI_API_KEY is not set")
-			return errors.New("OPENAI_API_KEY is not set")
-		}
+		return requireAPIKey("OPENAI", c.OpenAI.APIKey)
+	case "anthropic":
+		return requireAPIKey("ANTHROPIC", c.Anthropic.APIKey)
+	case "googleai":
+		return requireAPIKey("GOOGLEAI", c.GoogleAI.APIKey)
 	case "ollama":
 		if c.Ollama.Model == "" {
-			log.Error().Msg("OLLAMA_MODEL is not set")
 			return errors.New("OLLAMA_MODEL is not set")
 		}
 		if c.Ollama.BaseURL == "" {
-			log.Error().Msg("OLLAMA_BASE_URL is not set")
 			return errors.New("OLLAMA_BASE_URL is not set")
 		}
-	case "anthropic":
-		if c.Anthropic.APIKey == "" {
-			log.Error().Msg("ANTHROPIC_API_KEY is not set")
-			return errors.New("ANTHROPIC_API_KEY is not set")
-		}
-	case "googleai":
-		if c.GoogleAI.APIKey == "" {
-			log.Error().Msg("GOOGLEAI_API_KEY is not set")
-			return errors.New("GOOGLEAI_API_KEY is not set")
-		}
-	default:
-		return fmt.Errorf("unsupported LLM_PROVIDER: %s", c.LLMProvider)
+		return nil
 	}
+	return fmt.Errorf("unsupported LLM_PROVIDER: %s", c.LLMProvider)
+}
 
+func requireAPIKey(prefix, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s_API_KEY is not set", prefix)
+	}
 	return nil
 }

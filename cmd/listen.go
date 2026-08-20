@@ -2,8 +2,8 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -15,13 +15,14 @@ import (
 	"github.com/particledecay/slackmoji-notifier/pkg/config"
 	"github.com/particledecay/slackmoji-notifier/pkg/llm"
 	"github.com/particledecay/slackmoji-notifier/pkg/slack"
+	"github.com/particledecay/slackmoji-notifier/pkg/store"
 )
 
 var listenCmd = &cobra.Command{
 	Use:   "listen",
 	Short: "Listen for new emoji events in Slack",
 	Long:  `Start listening for new emoji events in the configured Slack workspace and send notifications.`,
-	Run:   runListen,
+	RunE:  runListen,
 }
 
 func init() {
@@ -29,114 +30,111 @@ func init() {
 }
 
 func createLLMClient(cfg *config.Config) (llm.LLMClient, error) {
-	var err error
-	var client llm.LLMClient
-
 	switch cfg.LLMProvider {
 	case "openai":
-		client, err = llm.NewOpenAIClient(cfg.OpenAI.APIKey, cfg.OpenAI.Model, cfg.SystemPrompt, cfg.OpenAI.MaxTokens)
-		if err != nil {
-			return nil, err
-		}
-		log.Debug().Msg("OpenAI client initialized")
-
+		return llm.NewOpenAIClient(cfg.OpenAI.APIKey, cfg.OpenAI.Model, cfg.OpenAI.BaseURL, cfg.SystemPrompt, cfg.OpenAI.MaxTokens)
 	case "ollama":
-		client, err = llm.NewOllamaClient(cfg.Ollama.Model, cfg.Ollama.BaseURL, cfg.SystemPrompt)
-		if err != nil {
-			return nil, err
-		}
-		log.Debug().Msg("Ollama client initialized")
-
+		return llm.NewOllamaClient(cfg.Ollama.Model, cfg.Ollama.BaseURL, cfg.SystemPrompt)
 	case "anthropic":
-		client, err = llm.NewAnthropicClient(cfg.Anthropic.APIKey, cfg.Anthropic.Model, cfg.SystemPrompt, cfg.Anthropic.MaxTokens)
-		if err != nil {
-			return nil, err
-		}
-		log.Debug().Msg("Anthropic client initialized")
-
+		return llm.NewAnthropicClient(cfg.Anthropic.APIKey, cfg.Anthropic.Model, cfg.SystemPrompt, cfg.Anthropic.MaxTokens)
 	case "googleai":
-		client, err = llm.NewGoogleAIClient(cfg.GoogleAI.APIKey, cfg.GoogleAI.Model, cfg.SystemPrompt, cfg.GoogleAI.MaxTokens)
-		if err != nil {
-			return nil, err
-		}
-		log.Debug().Msg("GoogleAI client initialized")
-
-	default:
-		return nil, fmt.Errorf("unsupported LLM provider: %s", cfg.LLMProvider)
+		return llm.NewGoogleAIClient(cfg.GoogleAI.APIKey, cfg.GoogleAI.Model, cfg.SystemPrompt, cfg.GoogleAI.MaxTokens)
 	}
-
-	return client, nil
+	return nil, fmt.Errorf("unsupported LLM provider: %s", cfg.LLMProvider)
 }
 
-func runListen(cmd *cobra.Command, args []string) {
+func createEmojiStore(cfg *config.Config) (store.EmojiStore, error) {
+	if cfg.SQLitePath == "" {
+		log.Info().Msg("using in-memory emoji store (not persistent, not HA-safe)")
+		return store.NewMemory(), nil
+	}
+	log.Info().Str("path", cfg.SQLitePath).Msg("using sqlite emoji store")
+	return store.NewSQLite(cfg.SQLitePath)
+}
+
+func runListen(cmd *cobra.Command, args []string) error {
 	log.Debug().Msg("starting listen command")
 
 	cfg := config.New()
 	if err := cfg.Validate(); err != nil {
-		log.Fatal().Err(err).Msg("invalid configuration")
+		return fmt.Errorf("invalid configuration: %w", err)
 	}
-	log.Debug().Msg("configuration validated successfully")
 
 	llmClient, err := createLLMClient(cfg)
 	if err != nil {
-		log.Fatal().Err(err).Msg("failed to create LLM client")
+		return fmt.Errorf("failed to create LLM client: %w", err)
 	}
 
-	n := notifier.New(llmClient, cfg.Slack.LogOnly)
-	log.Debug().Msg("notifier created")
-
-	debugEventHandler := func(event any) {
-		log.Debug().Interface("event", event).Msg("received Slack event")
-		n.HandleEvent(event)
+	emojiStore, err := createEmojiStore(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to create emoji store: %w", err)
 	}
+	defer func() {
+		if err := emojiStore.Close(); err != nil {
+			log.Error().Err(err).Msg("failed to close emoji store")
+		}
+	}()
 
-	log.Debug().Str("channel", cfg.Slack.Channel).Msg("initializing Slack client")
 	slackClient, err := slack.NewClient(
 		slack.WithAPIToken(cfg.Slack.BotToken, cfg.Slack.AppToken),
 		slack.WithChannel(cfg.Slack.Channel),
-		slack.WithEventHandler(debugEventHandler),
 	)
 	if err != nil {
-		log.Fatal().Err(err).Msg("failed to create Slack client")
+		return fmt.Errorf("failed to create Slack client: %w", err)
 	}
-	log.Debug().Msg("Slack client created successfully")
 
-	n.SetSlackClient(slackClient)
-	log.Debug().Msg("Slack client set in notifier")
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		sig := <-sigCh
-		log.Info().Str("signal", sig.String()).Msg("received shutdown signal, shutting down gracefully...")
-		cancel()
+	// Construct the notifier first so its HandleEvent method is a valid
+	// callable, then wire it into the slack client. Avoids the fragile
+	// "closure over an uninitialized *Notifier" pattern.
+	n := notifier.New(llmClient, slackClient, emojiStore, cfg.Slack.LogOnly)
+	slackClient.SetEventHandler(n.HandleEvent)
+	// Drain background sync goroutines before the store closes. Bound
+	// the drain so a stuck emoji.list doesn't outlive k8s
+	// terminationGracePeriodSeconds.
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := n.Shutdown(shutdownCtx); err != nil {
+			log.Warn().Err(err).Msg("notifier shutdown drain incomplete")
+		}
 	}()
 
+	// signal.NotifyContext handles SIGINT/SIGTERM cleanly, including
+	// resetting the signal handler on ctx release so a second signal is
+	// delivered normally (i.e. terminates the process).
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Optional HTTP health server. Empty HEALTH_ADDR disables it.
+	if cfg.HealthAddr != "" {
+		shutdownHealth, err := startHealthServer(cfg.HealthAddr, slackClient)
+		if err != nil {
+			return fmt.Errorf("failed to start health server on %s: %w", cfg.HealthAddr, err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownHealth(shutdownCtx); err != nil {
+				log.Error().Err(err).Msg("health server shutdown error")
+			}
+		}()
+	}
+
+	// Bootstrap sync BEFORE the socket connects, so replayed events
+	// from Slack don't race a still-empty store and fire spurious "new
+	// emoji" notifications for the workspace's existing set. If the
+	// user signals shutdown during bootstrap, skip Listen and exit.
+	n.Sync(ctx)
+	if ctx.Err() != nil {
+		log.Info().Msg("shutdown signalled during bootstrap; exiting before listen")
+		return nil
+	}
+
 	log.Info().Msg("starting event listener")
-
-	if err := slackClient.ListenForEvents(); err != nil {
-		log.Error().Err(err).Msg("event listener stopped")
-		cancel()
+	err = slackClient.ListenForEvents(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Error().Err(err).Msg("event listener stopped with error")
 	}
-
-	<-ctx.Done()
 	log.Info().Msg("shutting down")
-
-	// Give ongoing operations some time to complete
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-
-	slackClient.Stop()
-	log.Debug().Msg("Slack client stopped")
-	n.Stop()
-	log.Debug().Msg("notifier stopped")
-
-	select {
-	case <-shutdownCtx.Done():
-		log.Warn().Msg("shutdown timed out")
-	default:
-		log.Info().Msg("shutdown completed successfully")
-	}
+	return err
 }

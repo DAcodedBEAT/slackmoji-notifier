@@ -3,13 +3,13 @@ package llm
 import (
 	"context"
 	"fmt"
-	"strings"
 
-	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/anthropic"
-	"github.com/tmc/langchaingo/llms/googleai"
-	"github.com/tmc/langchaingo/llms/ollama"
-	"github.com/tmc/langchaingo/llms/openai"
+	"github.com/zendev-sh/goai"
+	"github.com/zendev-sh/goai/provider"
+	"github.com/zendev-sh/goai/provider/anthropic"
+	"github.com/zendev-sh/goai/provider/google"
+	"github.com/zendev-sh/goai/provider/ollama"
+	"github.com/zendev-sh/goai/provider/openai"
 )
 
 // LLMClient defines the methods that an LLM client should implement
@@ -17,161 +17,88 @@ type LLMClient interface {
 	GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error)
 }
 
-// generateContentWithLLM is a helper function that handles the common logic for generating content
-func generateContentWithLLM(ctx context.Context, llm interface {
-	GenerateContent(ctx context.Context, messages []llms.MessageContent, options ...llms.CallOption) (*llms.ContentResponse, error)
-}, systemPrompt, message string, maxTokens int, streamToStdout bool, providerName string) (string, error) {
-	var sb strings.Builder
-
-	messageContents := []llms.MessageContent{
-		{Parts: []llms.ContentPart{llms.TextContent{Text: systemPrompt}}, Role: llms.ChatMessageTypeSystem},
-		{Parts: []llms.ContentPart{llms.TextContent{Text: message}}, Role: llms.ChatMessageTypeHuman},
-	}
-
-	options := []llms.CallOption{
-		llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
-			if streamToStdout {
-				fmt.Print(string(chunk))
-			} else {
-				sb.Write(chunk)
-			}
-			return nil
-		}),
-	}
-
-	if maxTokens > 0 {
-		options = append(options, llms.WithMaxTokens(maxTokens))
-	}
-
-	content, err := llm.GenerateContent(ctx, messageContents, options...)
-	if err != nil {
-		return "", fmt.Errorf("failed to generate content from %s: %w", providerName, err)
-	}
-
-	if streamToStdout {
-		return "", nil
-	}
-
-	return content.Choices[0].Content, nil
-}
-
-// OpenAIClient implements LLMClient for OpenAI models
-type OpenAIClient struct {
-	llm          *openai.LLM
-	modelName    string
-	maxTokens    int
+type GoAIClient struct {
+	model        provider.LanguageModel
 	systemPrompt string
+	maxTokens    int
 }
 
-// NewOpenAIClient creates a new OpenAI LLM client
-func NewOpenAIClient(apiKey, modelName, systemPrompt string, maxTokens int) (*OpenAIClient, error) {
-	llm, err := openai.New(
-		openai.WithToken(apiKey),
-		openai.WithModel(modelName),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create OpenAI client: %w", err)
+// NewOpenAIClient creates a new OpenAI LLM client. baseURL is optional;
+// pass a non-empty value to target any OpenAI-compatible endpoint
+// (e.g. Groq, DeepSeek, OpenRouter, Together, vLLM, LM Studio).
+func NewOpenAIClient(apiKey, modelName, baseURL, systemPrompt string, maxTokens int) (*GoAIClient, error) {
+	opts := []openai.Option{openai.WithAPIKey(apiKey)}
+	if baseURL != "" {
+		opts = append(opts, openai.WithBaseURL(baseURL))
 	}
-	return &OpenAIClient{
-		llm:          llm,
-		modelName:    modelName,
-		maxTokens:    maxTokens,
+	model := openai.Chat(modelName, opts...)
+	return &GoAIClient{
+		model:        model,
 		systemPrompt: systemPrompt,
+		maxTokens:    maxTokens,
 	}, nil
-}
-
-// GenerateCompletion sends a list of messages to the OpenAI API and returns the response
-func (c *OpenAIClient) GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error) {
-	return generateContentWithLLM(ctx, c.llm, c.systemPrompt, message, c.maxTokens, streamToStdout, "OpenAI")
-}
-
-// OllamaClient implements LLMClient for Ollama models
-type OllamaClient struct {
-	llm           *ollama.LLM
-	modelName     string
-	ollamaBaseURL string
-	systemPrompt  string
-}
-
-// NewOllamaClient creates a new Ollama LLM client
-func NewOllamaClient(modelName, ollamaBaseURL, systemPrompt string) (*OllamaClient, error) {
-	llm, err := ollama.New(
-		ollama.WithModel(modelName),
-		ollama.WithServerURL(ollamaBaseURL),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Ollama client: %w", err)
-	}
-	return &OllamaClient{
-		llm:           llm,
-		modelName:     modelName,
-		ollamaBaseURL: ollamaBaseURL,
-		systemPrompt:  systemPrompt,
-	}, nil
-}
-
-// GenerateCompletion sends a list of messages to the Ollama API and returns the response
-func (c *OllamaClient) GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error) {
-	return generateContentWithLLM(ctx, c.llm, c.systemPrompt, message, 0, streamToStdout, "Ollama")
-}
-
-// AnthropicClient implements LLMClient for Anthropic models
-type AnthropicClient struct {
-	llm          *anthropic.LLM
-	modelName    string
-	maxTokens    int
-	systemPrompt string
 }
 
 // NewAnthropicClient creates a new Anthropic LLM client
-func NewAnthropicClient(apiKey, modelName, systemPrompt string, maxTokens int) (*AnthropicClient, error) {
-	llm, err := anthropic.New(
-		anthropic.WithToken(apiKey),
-		anthropic.WithModel(modelName),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Anthropic client: %w", err)
-	}
-	return &AnthropicClient{
-		llm:          llm,
-		modelName:    modelName,
-		maxTokens:    maxTokens,
+func NewAnthropicClient(apiKey, modelName, systemPrompt string, maxTokens int) (*GoAIClient, error) {
+	model := anthropic.Chat(modelName, anthropic.WithAPIKey(apiKey))
+	return &GoAIClient{
+		model:        model,
 		systemPrompt: systemPrompt,
+		maxTokens:    maxTokens,
 	}, nil
-}
-
-// GenerateCompletion sends a list of messages to the Anthropic API and returns the response
-func (c *AnthropicClient) GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error) {
-	return generateContentWithLLM(ctx, c.llm, c.systemPrompt, message, c.maxTokens, streamToStdout, "Anthropic")
-}
-
-// GoogleAIClient implements LLMClient for Google AI models
-type GoogleAIClient struct {
-	llm          *googleai.GoogleAI
-	modelName    string
-	maxTokens    int
-	systemPrompt string
 }
 
 // NewGoogleAIClient creates a new Google AI LLM client
-func NewGoogleAIClient(apiKey, modelName, systemPrompt string, maxTokens int) (*GoogleAIClient, error) {
-	llm, err := googleai.New(
-		context.Background(),
-		googleai.WithAPIKey(apiKey),
-		googleai.WithDefaultModel(modelName),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create GoogleAI client: %w", err)
-	}
-	return &GoogleAIClient{
-		llm:          llm,
-		modelName:    modelName,
+func NewGoogleAIClient(apiKey, modelName, systemPrompt string, maxTokens int) (*GoAIClient, error) {
+	model := google.Chat(modelName, google.WithAPIKey(apiKey))
+	return &GoAIClient{
+		model:        model,
+		systemPrompt: systemPrompt,
 		maxTokens:    maxTokens,
+	}, nil
+}
+
+// NewOllamaClient creates a new Ollama LLM client
+func NewOllamaClient(modelName, ollamaBaseURL, systemPrompt string) (*GoAIClient, error) {
+	var opts []ollama.Option
+	if ollamaBaseURL != "" {
+		opts = append(opts, ollama.WithBaseURL(ollamaBaseURL))
+	}
+	model := ollama.Chat(modelName, opts...)
+	return &GoAIClient{
+		model:        model,
 		systemPrompt: systemPrompt,
 	}, nil
 }
 
-// GenerateCompletion sends a list of messages to the Google AI API and returns the response
-func (c *GoogleAIClient) GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error) {
-	return generateContentWithLLM(ctx, c.llm, c.systemPrompt, message, c.maxTokens, streamToStdout, "GoogleAI")
+// GenerateCompletion sends a message to the LLM and returns the response
+func (c *GoAIClient) GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error) {
+	opts := []goai.Option{
+		goai.WithPrompt(message),
+	}
+	if c.systemPrompt != "" {
+		opts = append(opts, goai.WithSystem(c.systemPrompt))
+	}
+	if c.maxTokens > 0 {
+		opts = append(opts, goai.WithMaxOutputTokens(c.maxTokens))
+	}
+
+	if streamToStdout {
+		stream, err := goai.StreamText(ctx, c.model, opts...)
+		if err != nil {
+			return "", fmt.Errorf("failed to stream text: %w", err)
+		}
+		for chunk := range stream.TextStream() {
+			fmt.Print(chunk)
+		}
+		return "", nil
+	}
+
+	result, err := goai.GenerateText(ctx, c.model, opts...)
+	if err != nil {
+		return "", fmt.Errorf("failed to generate text: %w", err)
+	}
+
+	return result.Text, nil
 }

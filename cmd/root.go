@@ -10,9 +10,11 @@ import (
 
 var (
 	rootCmd = &cobra.Command{
-		Use:   "slackmoji-notifier",
-		Short: "A CLI tool to notify users of new emojis in a Slack workspace",
-		Long:  `A CLI tool to notify users of new emojis in a Slack workspace.`,
+		Use:           "slackmoji-notifier",
+		Short:         "A CLI tool to notify users of new emojis in a Slack workspace",
+		Long:          `A CLI tool to notify users of new emojis in a Slack workspace.`,
+		SilenceUsage:  true,
+		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			setupLogger()
 		},
