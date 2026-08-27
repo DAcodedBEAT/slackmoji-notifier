@@ -4,7 +4,13 @@
   "description": "Schema for the slackmoji-notifier Helm chart values.",
   "type": "object",
   "additionalProperties": true,
-  "required": ["replicaCount", "image", "slack", "llm", "persistence"],
+  "required": [
+    "replicaCount",
+    "image",
+    "slack",
+    "llm",
+    "persistence"
+  ],
   "properties": {
     "replicaCount": {
       "type": "integer",
@@ -17,29 +23,49 @@
     "verbose": {
       "type": "boolean"
     },
-    "nameOverride": { "type": "string" },
-    "fullnameOverride": { "type": "string" },
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    },
     "imagePullSecrets": {
       "type": "array",
-      "items": { "type": "object" }
+      "items": {
+        "type": "object"
+      }
     },
     "image": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["repository", "pullPolicy"],
+      "required": [
+        "repository",
+        "pullPolicy"
+      ],
       "properties": {
-        "repository": { "type": "string", "minLength": 1 },
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
         "pullPolicy": {
           "type": "string",
-          "enum": ["Always", "IfNotPresent", "Never"]
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
         },
-        "tag": { "type": "string" }
+        "tag": {
+          "type": "string"
+        }
       }
     },
     "slack": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["channel"],
+      "required": [
+        "channel"
+      ],
       "properties": {
         "channel": {
           "type": "string",
@@ -47,31 +73,59 @@
           "description": "Slack channel to notify. Must begin with '#' or be a channel ID (starts with C, G, or D).",
           "pattern": "^(#.+|[CGD][A-Z0-9]{8,})$"
         },
-        "botToken": { "type": "string" },
-        "appToken": { "type": "string" },
-        "logOnly": { "type": "boolean" }
+        "botToken": {
+          "type": "string"
+        },
+        "appToken": {
+          "type": "string"
+        },
+        "logOnly": {
+          "type": "boolean"
+        }
       }
     },
     "llm": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["provider"],
+      "required": [
+        "provider"
+      ],
       "properties": {
         "provider": {
           "type": "string",
-          "enum": ["openai", "anthropic", "googleai", "ollama"]
+          "enum": [
+            "openai",
+            "anthropic",
+            "googleai",
+            "ollama"
+          ]
         },
-        "systemPrompt": { "type": "string" },
+        "systemPrompt": {
+          "type": "string"
+        },
         "openai": {
           "type": "object",
           "additionalProperties": true,
           "properties": {
-            "model": { "type": "string", "minLength": 1 },
-            "maxTokens": { "type": "integer", "minimum": 1 },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxTokens": {
+              "type": "integer",
+              "minimum": 1
+            },
             "baseURL": {
               "oneOf": [
-                { "type": "string", "maxLength": 0 },
-                { "type": "string", "format": "uri", "pattern": "^https?://" }
+                {
+                  "type": "string",
+                  "maxLength": 0
+                },
+                {
+                  "type": "string",
+                  "format": "uri",
+                  "pattern": "^https?://"
+                }
               ]
             }
           }
@@ -80,24 +134,42 @@
           "type": "object",
           "additionalProperties": true,
           "properties": {
-            "model": { "type": "string", "minLength": 1 },
-            "maxTokens": { "type": "integer", "minimum": 1 }
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxTokens": {
+              "type": "integer",
+              "minimum": 1
+            }
           }
         },
         "googleai": {
           "type": "object",
           "additionalProperties": true,
           "properties": {
-            "model": { "type": "string", "minLength": 1 },
-            "maxTokens": { "type": "integer", "minimum": 1 }
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxTokens": {
+              "type": "integer",
+              "minimum": 1
+            }
           }
         },
         "ollama": {
           "type": "object",
           "additionalProperties": true,
-          "required": ["model", "baseURL"],
+          "required": [
+            "model",
+            "baseURL"
+          ],
           "properties": {
-            "model": { "type": "string", "minLength": 1 },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
             "baseURL": {
               "type": "string",
               "format": "uri",
@@ -111,39 +183,63 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
-        "createSecret": { "type": "boolean" },
-        "secretName": { "type": "string" },
+        "createSecret": {
+          "type": "boolean"
+        },
+        "secretName": {
+          "type": "string"
+        },
         "slack": {
           "type": "object",
           "additionalProperties": true,
           "properties": {
-            "botToken": { "type": "string" },
-            "appToken": { "type": "string" }
+            "botToken": {
+              "type": "string"
+            },
+            "appToken": {
+              "type": "string"
+            }
           }
         },
         "openai": {
           "type": "object",
           "additionalProperties": true,
-          "properties": { "apiKey": { "type": "string" } }
+          "properties": {
+            "apiKey": {
+              "type": "string"
+            }
+          }
         },
         "anthropic": {
           "type": "object",
           "additionalProperties": true,
-          "properties": { "apiKey": { "type": "string" } }
+          "properties": {
+            "apiKey": {
+              "type": "string"
+            }
+          }
         },
         "googleai": {
           "type": "object",
           "additionalProperties": true,
-          "properties": { "apiKey": { "type": "string" } }
+          "properties": {
+            "apiKey": {
+              "type": "string"
+            }
+          }
         }
       }
     },
     "persistence": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["enabled"],
+      "required": [
+        "enabled"
+      ],
       "properties": {
-        "enabled": { "type": "boolean" },
+        "enabled": {
+          "type": "boolean"
+        },
         "path": {
           "type": "string",
           "description": "Absolute path inside the container to the sqlite file.",
@@ -153,24 +249,41 @@
           "type": "string",
           "pattern": "^[0-9]+(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|K)?$"
         },
-        "storageClass": { "type": "string" },
+        "storageClass": {
+          "type": "string"
+        },
         "accessModes": {
           "type": "array",
           "minItems": 1,
           "items": {
             "type": "string",
-            "enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"]
+            "enum": [
+              "ReadWriteOnce",
+              "ReadWriteMany",
+              "ReadOnlyMany",
+              "ReadWriteOncePod"
+            ]
           }
         }
       },
       "allOf": [
         {
           "if": {
-            "properties": { "enabled": { "const": true } },
-            "required": ["enabled"]
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
           },
           "then": {
-            "required": ["path", "size", "accessModes"],
+            "required": [
+              "path",
+              "size",
+              "accessModes"
+            ],
             "properties": {
               "path": {
                 "type": "string",
@@ -181,16 +294,54 @@
         }
       ]
     },
-    "resources": { "type": "object" },
-    "livenessProbe": { "type": "object" },
-    "readinessProbe": { "type": "object" },
-    "podAnnotations": { "type": "object" },
-    "podLabels": { "type": "object" },
-    "podSecurityContext": { "type": "object" },
-    "securityContext": { "type": "object" },
-    "nodeSelector": { "type": "object" },
-    "tolerations": { "type": "array" },
-    "affinity": { "type": "object" }
+    "resources": {
+      "type": "object"
+    },
+    "livenessProbe": {
+      "type": "object"
+    },
+    "readinessProbe": {
+      "type": "object"
+    },
+    "podAnnotations": {
+      "type": "object"
+    },
+    "podLabels": {
+      "type": "object"
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "securityContext": {
+      "type": "object"
+    },
+    "nodeSelector": {
+      "type": "object"
+    },
+    "tolerations": {
+      "type": "array"
+    },
+    "affinity": {
+      "type": "object"
+    },
+    "health": {
+      "type": "object",
+      "description": "HTTP health server (/healthz, /readyz). Disabling it also removes the container port and both probes.",
+      "additionalProperties": true,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    }
   },
   "allOf": [
     {
@@ -198,15 +349,25 @@
       "if": {
         "properties": {
           "persistence": {
-            "properties": { "enabled": { "const": true } },
-            "required": ["enabled"]
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
           }
         },
-        "required": ["persistence"]
+        "required": [
+          "persistence"
+        ]
       },
       "then": {
         "properties": {
-          "replicaCount": { "const": 1 }
+          "replicaCount": {
+            "const": 1
+          }
         }
       }
     }

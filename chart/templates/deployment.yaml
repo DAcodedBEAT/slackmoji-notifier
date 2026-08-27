@@ -6,6 +6,18 @@ metadata:
     {{- include "slackmoji-notifier.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- if .Values.strategy }}
+  strategy:
+    {{- toYaml .Values.strategy | nindent 4 }}
+  {{- else if .Values.persistence.enabled }}
+  # A ReadWriteOnce PVC attaches to one pod at a time, so the default
+  # RollingUpdate deadlocks: the new pod blocks waiting for a volume the
+  # outgoing pod still holds, and the rollout never completes. Recreate
+  # terminates the old pod first. Override via .Values.strategy if the
+  # storage class is genuinely ReadWriteMany.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "slackmoji-notifier.selectorLabels" . | nindent 6 }}
@@ -82,19 +94,32 @@ spec:
             - name: SQLITE_PATH
               value: {{ .Values.persistence.path | quote }}
             {{- end }}
+            {{- if .Values.health.enabled }}
             - name: HEALTH_ADDR
-              value: ":8080"
+              value: {{ printf ":%d" (int .Values.health.port) | quote }}
+            {{- else }}
+            # Empty disables the HTTP health server. Set explicitly so it
+            # overrides the image's own HEALTH_ADDR default.
+            - name: HEALTH_ADDR
+              value: ""
+            {{- end }}
           envFrom:
             - secretRef:
                 name: {{ .Values.secret.secretName | default (include "slackmoji-notifier.fullname" .) }}
+          {{- if .Values.health.enabled }}
           ports:
             - name: health
-              containerPort: 8080
+              containerPort: {{ .Values.health.port }}
               protocol: TCP
+          {{- with .Values.livenessProbe }}
           livenessProbe:
-            {{- toYaml .Values.livenessProbe | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
           readinessProbe:
-            {{- toYaml .Values.readinessProbe | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- if or .Values.persistence.enabled .Values.volumeMounts }}

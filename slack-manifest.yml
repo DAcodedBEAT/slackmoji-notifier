@@ -1,0 +1,25 @@
+# see https://api.slack.com/concepts/manifests for slack manifest documentation
+
+_metadata:
+  major_version: 2
+  minor_version: 1
+
+display_information:
+  name: Slackmoji Notifier
+  description: A Slack bot that monitors new emoji additions and generates creative descriptions.
+  background_color: "#6c5994"
+
+features:
+  bot_user:
+    display_name: slackmoji-notifier
+
+settings:
+  socket_mode_enabled: true
+
+oauth_config:
+  scopes:
+    bot:
+      - channels:read
+      - chat:write
+      - chat:write.public
+      - emoji:read

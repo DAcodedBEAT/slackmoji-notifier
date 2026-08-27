@@ -2,7 +2,19 @@
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 
+# The sqlite emoji store is pod-local, so more than one replica means
+# duplicate notifications. Keep this at 1 unless you have swapped in a
+# shared store; the chart refuses to render replicaCount > 1 together
+# with persistence.enabled.
 replicaCount: 1
+
+# Deployment update strategy. Left empty, the chart picks a safe default:
+# Recreate when persistence.enabled (a ReadWriteOnce PVC cannot attach to
+# the old and new pod at once), otherwise Kubernetes' RollingUpdate.
+# Set explicitly to override, e.g. for a ReadWriteMany storage class:
+#   strategy:
+#     type: RollingUpdate
+strategy: {}
 
 image:
   repository: particledecay/slackmoji-notifier
@@ -76,6 +88,13 @@ resources:
   requests:
     cpu: 100m
     memory: 128Mi
+
+# HTTP health server exposing /healthz (liveness) and /readyz
+# (readiness). Disabling it also drops the container port and both
+# probes, since there would be nothing left to probe.
+health:
+  enabled: true
+  port: 8080
 
 livenessProbe:
   httpGet:
