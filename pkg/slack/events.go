@@ -3,6 +3,8 @@ package slack
 import (
 	"context"
 	"errors"
+	"hash/fnv"
+	"sync"
 
 	"github.com/rs/zerolog/log"
 	"github.com/slack-go/slack/socketmode"
@@ -11,11 +13,41 @@ import (
 // EventHandler is a function type for handling Slack events.
 type EventHandler func(ctx context.Context, event socketmode.Event)
 
+// PartitionKeyFunc derives an ordering key from an event. Events sharing
+// a key are handled by the same worker, in arrival order; events with
+// different keys may be handled concurrently.
+//
+// Returning "" means "no ordering requirement" — the event is spread
+// across partitions freely.
+type PartitionKeyFunc func(event socketmode.Event) string
+
+const (
+	// defaultWorkers is how many events are handled concurrently.
+	//
+	// Handling an emoji_changed event costs an LLM round trip plus a
+	// Slack post — seconds, not microseconds. Running the handler
+	// inline on the receive loop meant a bulk emoji upload was
+	// processed strictly serially, and nothing else (including acks)
+	// moved until each one finished. A small pool is enough: the work
+	// is entirely I/O-bound and Slack rate limits the posts anyway.
+	defaultWorkers = 4
+	// eventQueueDepth buffers events that have been acked but not yet
+	// handled. Deep enough to absorb a burst of an emoji pack upload
+	// without making the receive loop wait on a worker.
+	eventQueueDepth = 64
+)
+
 // ListenForEvents drives the socket mode connection and dispatches events
 // through the registered handler until ctx is cancelled or the underlying
 // connection fails. It blocks; callers cancel ctx (or wait for the
 // returned error) to stop. Returns nil if ctx was cancelled cleanly,
 // otherwise the underlying error from socketClient.RunContext.
+//
+// Events are acknowledged on the receive loop and handled by a pool of
+// workers, so a slow handler delays neither the ack nor other events.
+// All workers have returned by the time this function does, so it is
+// safe for the caller to tear down handler dependencies (the store, for
+// instance) once it returns.
 func (c *Client) ListenForEvents(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -24,6 +56,32 @@ func (c *Client) ListenForEvents(ctx context.Context) error {
 	runErrCh := make(chan error, 1)
 	go func() {
 		runErrCh <- c.socketClient.RunContext(ctx)
+	}()
+
+	// One queue per worker, rather than one shared queue, so that events
+	// routed to the same partition are handled strictly in arrival
+	// order. See partitionFor.
+	partitions := c.partitionCount()
+	queues := make([]chan socketmode.Event, partitions)
+	var wg sync.WaitGroup
+	for i := range queues {
+		queues[i] = make(chan socketmode.Event, eventQueueDepth)
+		wg.Add(1)
+		go func(in <-chan socketmode.Event) {
+			defer wg.Done()
+			for evt := range in {
+				c.handle(ctx, evt)
+			}
+		}(queues[i])
+	}
+	// Registered last, so it runs first on return: drain the workers
+	// before the deferred cancel() above pulls the context out from
+	// under any in-flight handler.
+	defer func() {
+		for _, q := range queues {
+			close(q)
+		}
+		wg.Wait()
 	}()
 
 	for {
@@ -45,14 +103,93 @@ func (c *Client) ListenForEvents(ctx context.Context) error {
 				}
 				return err
 			}
-			c.dispatch(ctx, evt)
+			c.receive(ctx, evt, queues)
 		}
 	}
 }
 
-func (c *Client) dispatch(ctx context.Context, evt socketmode.Event) {
+// partitionCount is how many independent worker queues to run. Without a
+// partition key there is no way to keep related events together, so we
+// fall back to a single serial worker rather than silently reordering
+// them.
+func (c *Client) partitionCount() int {
+	if c.partitionKey() == nil {
+		return 1
+	}
+	return c.workers
+}
+
+// receive runs on the socket receive loop for every inbound event. It
+// does only work that must be immediate and ordered — connection
+// bookkeeping and the ack — then routes the event to a worker.
+func (c *Client) receive(ctx context.Context, evt socketmode.Event, queues []chan socketmode.Event) {
 	c.trackConnection(evt)
-	if c.eventHandler == nil {
+	c.ack(evt)
+
+	queue := queues[c.partitionFor(evt, len(queues))]
+	select {
+	case queue <- evt:
+	case <-ctx.Done():
+		log.Warn().Str("event_type", string(evt.Type)).Msg("dropping event; shutting down")
+	}
+}
+
+// partitionFor picks the worker queue for an event. Events that share a
+// partition key land on the same queue and are therefore handled in
+// arrival order, which matters because Slack can emit an add and a
+// remove for one emoji back to back: handling those out of order would
+// announce an emoji that no longer exists.
+//
+// Events with no key (lifecycle events, and anything the key function
+// doesn't recognise) carry no ordering requirement, so they are spread
+// by a rotating counter to keep them off a single hot queue.
+func (c *Client) partitionFor(evt socketmode.Event, partitions int) int {
+	if partitions <= 1 {
+		return 0
+	}
+	keyFn := c.partitionKey()
+	if keyFn == nil {
+		return 0
+	}
+	key := keyFn(evt)
+	if key == "" {
+		return int(c.rotate.Add(1)-1) % partitions
+	}
+	h := fnv.New32a()
+	// Hash32a.Write never returns an error.
+	_, _ = h.Write([]byte(key))
+	return int(h.Sum32() % uint32(partitions))
+}
+
+// ack acknowledges the request envelope. slack-go does not do this for
+// us, and Slack redelivers any envelope it hasn't seen an ack for within
+// a few seconds — which an LLM round trip always exceeds. Unacked
+// events therefore arrived two or three times each and counted against
+// the app's Slack-side failure rate.
+//
+// Acking here, before the handler runs, is the point: the ack means
+// "received", not "processed". Duplicate suppression is the store's job
+// (see notifier's MarkSeen), so an ack we send and then fail to act on
+// costs a missed notification, not a duplicate one.
+//
+// Only request-bearing envelopes carry an ID; `hello` and `disconnect`
+// arrive as Requests with an empty EnvelopeID and must not be acked.
+func (c *Client) ack(evt socketmode.Event) {
+	if evt.Request == nil || evt.Request.EnvelopeID == "" {
+		return
+	}
+	if err := c.socketClient.Ack(*evt.Request); err != nil {
+		log.Warn().Err(err).
+			Str("event_type", string(evt.Type)).
+			Msg("failed to ack socket mode request; Slack will redeliver")
+	}
+}
+
+// handle invokes the registered event handler. Runs on a worker
+// goroutine, so it must not assume it is the only one in flight.
+func (c *Client) handle(ctx context.Context, evt socketmode.Event) {
+	handler := c.handler()
+	if handler == nil {
 		return
 	}
 	// Recover from panics so one bad event doesn't crash the whole
@@ -66,7 +203,7 @@ func (c *Client) dispatch(ctx context.Context, evt socketmode.Event) {
 				Msg("event handler panicked; dropping this event and continuing")
 		}
 	}()
-	c.eventHandler(ctx, evt)
+	handler(ctx, evt)
 }
 
 // trackConnection updates the connected flag from socket mode lifecycle

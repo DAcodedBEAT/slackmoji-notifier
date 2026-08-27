@@ -35,18 +35,30 @@ const (
 // transient failures (rate limits, 5xx, temporary network errors) with
 // exponential backoff. Permanent 4xx client errors return immediately.
 func (c *Client) SendMessage(ctx context.Context, content MessageContent) error {
-	opts := []slack.MsgOption{slack.MsgOptionText(content.Text, false)}
-	if len(content.Attachments) > 0 {
-		opts = append(opts, slack.MsgOptionAttachments(slack.Attachment{
-			ImageURL: content.Attachments[0].ImageURL,
-			Text:     content.Attachments[0].Text,
-		}))
-	}
+	opts := buildMessageOptions(content)
 
 	return retrySend(ctx, sendMessageMaxAttempts, sendMessageBaseBackoff, sendMessageMaxBackoff, func(ctx context.Context) error {
 		_, _, err := c.api.PostMessageContext(ctx, c.channel, opts...)
 		return err
 	})
+}
+
+// buildMessageOptions translates our MessageContent into slack-go
+// options. Every attachment is forwarded: an earlier version passed only
+// Attachments[0] and silently dropped the rest.
+func buildMessageOptions(content MessageContent) []slack.MsgOption {
+	opts := []slack.MsgOption{slack.MsgOptionText(content.Text, false)}
+	if len(content.Attachments) == 0 {
+		return opts
+	}
+	attachments := make([]slack.Attachment, 0, len(content.Attachments))
+	for _, a := range content.Attachments {
+		attachments = append(attachments, slack.Attachment{
+			ImageURL: a.ImageURL,
+			Text:     a.Text,
+		})
+	}
+	return append(opts, slack.MsgOptionAttachments(attachments...))
 }
 
 // retrySend runs fn with exponential backoff. It retries on rate-limit,
