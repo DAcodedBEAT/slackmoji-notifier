@@ -157,10 +157,19 @@ restarts.
 
 In the helm chart, set `persistence.enabled=true` to provision a
 PersistentVolumeClaim, mount it, and wire `SQLITE_PATH` through to the
-container. State is **not** currently shared across replicas, so keep
-`replicaCount: 1` when persistence is enabled.
+container. State is **not** currently shared across replicas, so the
+chart's schema requires `replicaCount: 1` whenever persistence is
+enabled. With persistence on, the chart also defaults the deployment to
+`strategy: Recreate`, because a ReadWriteOnce volume cannot attach to the
+outgoing and incoming pod at the same time and a rolling update would
+deadlock. Override via `strategy` if your storage class is ReadWriteMany.
 
-For more configuration options, see the [values.yaml](./values.yaml) file.
+The health server is controlled by `health.enabled` (default `true`) and
+`health.port` (default `8080`), which together set `HEALTH_ADDR`, the
+container port, and both probes. Setting `health.enabled=false` removes
+all three.
+
+For more configuration options, see the [values.yaml](./chart/values.yaml) file.
 
 ## Add a custom Slack bot to your workspace
 
