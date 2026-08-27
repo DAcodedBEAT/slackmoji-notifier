@@ -30,15 +30,16 @@ func init() {
 }
 
 func createLLMClient(cfg *config.Config) (llm.LLMClient, error) {
+	p := cfg.Provider
 	switch cfg.LLMProvider {
 	case "openai":
-		return llm.NewOpenAIClient(cfg.OpenAI.APIKey, cfg.OpenAI.Model, cfg.OpenAI.BaseURL, cfg.SystemPrompt, cfg.OpenAI.MaxTokens)
+		return llm.NewOpenAIClient(p.APIKey, p.Model, p.BaseURL, cfg.SystemPrompt, p.MaxTokens), nil
 	case "ollama":
-		return llm.NewOllamaClient(cfg.Ollama.Model, cfg.Ollama.BaseURL, cfg.SystemPrompt)
+		return llm.NewOllamaClient(p.Model, p.BaseURL, cfg.SystemPrompt), nil
 	case "anthropic":
-		return llm.NewAnthropicClient(cfg.Anthropic.APIKey, cfg.Anthropic.Model, cfg.SystemPrompt, cfg.Anthropic.MaxTokens)
+		return llm.NewAnthropicClient(p.APIKey, p.Model, cfg.SystemPrompt, p.MaxTokens), nil
 	case "googleai":
-		return llm.NewGoogleAIClient(cfg.GoogleAI.APIKey, cfg.GoogleAI.Model, cfg.SystemPrompt, cfg.GoogleAI.MaxTokens)
+		return llm.NewGoogleAIClient(p.APIKey, p.Model, cfg.SystemPrompt, p.MaxTokens), nil
 	}
 	return nil, fmt.Errorf("unsupported LLM provider: %s", cfg.LLMProvider)
 }
@@ -88,6 +89,9 @@ func runListen(cmd *cobra.Command, args []string) error {
 	// "closure over an uninitialized *Notifier" pattern.
 	n := notifier.New(llmClient, slackClient, emojiStore, cfg.Slack.LogOnly)
 	slackClient.SetEventHandler(n.HandleEvent)
+	// Without this the client falls back to a single worker, because it
+	// cannot otherwise tell which events must stay ordered.
+	slackClient.SetPartitionKey(notifier.PartitionKey)
 	// Drain background sync goroutines before the store closes. Bound
 	// the drain so a stuck emoji.list doesn't outlive k8s
 	// terminationGracePeriodSeconds.

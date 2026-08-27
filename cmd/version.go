@@ -10,16 +10,12 @@ var versionCmd = &cobra.Command{
 	Short: "Print version",
 	Long:  `Print version information`,
 	Args:  cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	Run: func(cmd *cobra.Command, args []string) {
 		if verbose {
-			if err := build.PrintLongVersion(); err != nil {
-				return err
-			}
-		} else {
-			build.PrintVersion()
+			build.PrintLongVersion()
+			return
 		}
-
-		return nil
+		build.PrintVersion()
 	},
 }
 

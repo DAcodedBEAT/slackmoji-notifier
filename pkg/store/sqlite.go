@@ -133,59 +133,98 @@ func (s *SQLiteStore) MarkSeen(ctx context.Context, name string) (bool, error) {
 	return n > 0, nil
 }
 
-// AbsorbSeen marks every name as known inside a single transaction so a
-// large bootstrap doesn't fsync once per emoji under WAL.
-func (s *SQLiteStore) AbsorbSeen(ctx context.Context, names []string) error {
+// reconcileBatch is the number of names per multi-row INSERT when
+// staging a workspace listing. Keeps the bound-parameter count far
+// below SQLite's default limit (32766) while still collapsing a
+// several-thousand-emoji workspace into a handful of round trips.
+const reconcileBatch = 500
+
+// Reconcile makes the emojis table agree with names inside a single
+// transaction: present names become known=1, and any stored name absent
+// from names becomes known=0 so a later re-add notifies again.
+//
+// names is staged into a temp table rather than compared in Go so both
+// halves are set-based SQL and the whole thing is one fsync under WAL.
+// Rows whose updated_at is at or after listedAt are left alone: the
+// listing predates them, so their absence from it proves nothing. See
+// EmojiStore.Reconcile. An empty slice is a no-op.
+func (s *SQLiteStore) Reconcile(ctx context.Context, names []string, listedAt time.Time) error {
 	if len(names) == 0 {
 		return nil
 	}
 	now := time.Now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("absorb seen: begin: %w", err)
+		return fmt.Errorf("reconcile: begin: %w", err)
 	}
 	// Rollback is a no-op after Commit; deferring it here catches any
 	// early return future maintainers might add without a manual rollback.
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `
-        INSERT INTO emojis(name, known, updated_at) VALUES(?, 1, ?)
-        ON CONFLICT(name) DO UPDATE SET known=1, updated_at=excluded.updated_at
-        WHERE emojis.known=0
-    `)
-	if err != nil {
-		return fmt.Errorf("absorb seen: prepare: %w", err)
+	// The temp table is per-connection and MaxOpenConns is 1, so it
+	// survives between syncs; clear it instead of recreating.
+	if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS reconcile_names(name TEXT PRIMARY KEY)`); err != nil {
+		return fmt.Errorf("reconcile: create staging table: %w", err)
 	}
-	defer func() { _ = stmt.Close() }()
-	for _, name := range names {
-		if _, err := stmt.ExecContext(ctx, name, now); err != nil {
-			return fmt.Errorf("absorb seen %q: %w", name, err)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM reconcile_names`); err != nil {
+		return fmt.Errorf("reconcile: clear staging table: %w", err)
+	}
+
+	for start := 0; start < len(names); start += reconcileBatch {
+		chunk := names[start:min(start+reconcileBatch, len(names))]
+		var b strings.Builder
+		b.WriteString(`INSERT OR IGNORE INTO reconcile_names(name) VALUES `)
+		args := make([]any, 0, len(chunk))
+		for i, name := range chunk {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString("(?)")
+			args = append(args, name)
+		}
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return fmt.Errorf("reconcile: stage names: %w", err)
 		}
 	}
+
+	// `WHERE true` disambiguates the SELECT's WHERE clause from the
+	// upsert's; SQLite's parser requires it for INSERT ... SELECT ...
+	// ON CONFLICT. See https://sqlite.org/lang_upsert.html#parsing_ambiguity
+	if _, err := tx.ExecContext(ctx, `
+        INSERT INTO emojis(name, known, updated_at)
+        SELECT name, 1, ? FROM reconcile_names WHERE true
+        ON CONFLICT(name) DO UPDATE SET known=1, updated_at=excluded.updated_at
+        WHERE emojis.known=0
+    `, now); err != nil {
+		return fmt.Errorf("reconcile: mark present: %w", err)
+	}
+
+	// updated_at has one-second granularity, so compare strictly: a row
+	// written in the same second as the listing might have been written
+	// after it, and keeping a stale entry one extra cycle is far cheaper
+	// than announcing an emoji twice.
+	if _, err := tx.ExecContext(ctx, `
+        UPDATE emojis SET known=0, updated_at=?
+        WHERE known=1
+          AND updated_at < ?
+          AND name NOT IN (SELECT name FROM reconcile_names)
+    `, now, listedAt.Unix()); err != nil {
+		return fmt.Errorf("reconcile: prune absent: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("absorb seen: commit: %w", err)
+		return fmt.Errorf("reconcile: commit: %w", err)
 	}
 	return nil
 }
 
-func (s *SQLiteStore) MarkRemoved(ctx context.Context, name string) error {
+func (s *SQLiteStore) MarkUnknown(ctx context.Context, name string) error {
 	now := time.Now().Unix()
 	_, err := s.db.ExecContext(ctx, `
         UPDATE emojis SET known=0, updated_at=? WHERE name=? AND known=1
     `, now, name)
 	if err != nil {
-		return fmt.Errorf("mark removed %q: %w", name, err)
-	}
-	return nil
-}
-
-func (s *SQLiteStore) Unmark(ctx context.Context, name string) error {
-	now := time.Now().Unix()
-	_, err := s.db.ExecContext(ctx, `
-        UPDATE emojis SET known=0, updated_at=? WHERE name=?
-    `, now, name)
-	if err != nil {
-		return fmt.Errorf("unmark %q: %w", name, err)
+		return fmt.Errorf("mark unknown %q: %w", name, err)
 	}
 	return nil
 }

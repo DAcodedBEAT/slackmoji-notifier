@@ -1,0 +1,1038 @@
+package notifier
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/slack-go/slack/slackevents"
+	"github.com/slack-go/slack/socketmode"
+
+	"github.com/particledecay/slackmoji-notifier/pkg/slack"
+	"github.com/particledecay/slackmoji-notifier/pkg/store"
+)
+
+// --- fakes ---------------------------------------------------------------
+
+type fakeSender struct {
+	mu   sync.Mutex
+	sent []slack.MessageContent
+	// sendErr, when non-nil, fails every SendMessage.
+	sendErr error
+
+	emojis     map[string]string
+	listErr    error
+	listCalls  int
+	listSignal chan struct{}
+	// listGate, when non-nil, blocks ListEmojis until it is closed, so a
+	// test can interleave work with an in-flight listing.
+	listGate chan struct{}
+}
+
+func (f *fakeSender) SendMessage(_ context.Context, content slack.MessageContent) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sendErr != nil {
+		return f.sendErr
+	}
+	f.sent = append(f.sent, content)
+	return nil
+}
+
+func (f *fakeSender) ListEmojis(_ context.Context) (map[string]string, error) {
+	f.mu.Lock()
+	f.listCalls++
+	signal := f.listSignal
+	gate := f.listGate
+	err, emojis := f.listErr, f.emojis
+	f.mu.Unlock()
+
+	if signal != nil {
+		signal <- struct{}{}
+	}
+	if gate != nil {
+		<-gate
+	}
+	if err != nil {
+		return nil, err
+	}
+	return emojis, nil
+}
+
+func (f *fakeSender) messages() []slack.MessageContent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]slack.MessageContent(nil), f.sent...)
+}
+
+func (f *fakeSender) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCalls
+}
+
+type fakeLLM struct {
+	mu       sync.Mutex
+	reply    string
+	err      error
+	prompts  []string
+	panicNow bool
+}
+
+func (f *fakeLLM) GenerateCompletion(_ context.Context, message string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prompts = append(f.prompts, message)
+	if f.panicNow {
+		panic("llm exploded")
+	}
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.reply, nil
+}
+
+func (f *fakeLLM) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.prompts)
+}
+
+// stubStore wraps a real store so individual operations can be made to
+// fail without reimplementing the semantics.
+type stubStore struct {
+	store.EmojiStore
+	markSeenErr    error
+	markUnknownErr error
+
+	mu    sync.Mutex
+	calls []string
+}
+
+func (s *stubStore) record(op string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, op)
+}
+
+func (s *stubStore) ops() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.calls...)
+}
+
+func (s *stubStore) MarkSeen(ctx context.Context, name string) (bool, error) {
+	s.record("MarkSeen:" + name)
+	if s.markSeenErr != nil {
+		return false, s.markSeenErr
+	}
+	return s.EmojiStore.MarkSeen(ctx, name)
+}
+
+func (s *stubStore) MarkUnknown(ctx context.Context, name string) error {
+	s.record("MarkUnknown:" + name)
+	if s.markUnknownErr != nil {
+		return s.markUnknownErr
+	}
+	return s.EmojiStore.MarkUnknown(ctx, name)
+}
+
+// --- helpers -------------------------------------------------------------
+
+// newTestNotifier builds a Notifier and guarantees the background sync
+// worker is drained when the test ends.
+func newTestNotifier(t *testing.T, llmClient *fakeLLM, sender *fakeSender, st store.EmojiStore, logOnly bool) *Notifier {
+	t.Helper()
+	n := New(llmClient, sender, st, logOnly)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := n.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	return n
+}
+
+func emojiEvent(t *testing.T, ev *slackevents.EmojiChangedEvent, at time.Time, retry int) socketmode.Event {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"event_id":      "Ev0PV52K25",
+		"event_time":    at.Unix(),
+		"retry_attempt": retry,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	return socketmode.Event{
+		Type:    socketmode.EventTypeEventsAPI,
+		Request: &socketmode.Request{EnvelopeID: "env-1", Payload: payload},
+		Data: slackevents.EventsAPIEvent{
+			Type: slackevents.CallbackEvent,
+			InnerEvent: slackevents.EventsAPIInnerEvent{
+				Type: "emoji_changed",
+				Data: ev,
+			},
+		},
+	}
+}
+
+func addEvent(t *testing.T, name, value string) socketmode.Event {
+	t.Helper()
+	return emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "add", Name: name, Value: value,
+	}, time.Now(), 0)
+}
+
+// --- new emoji -----------------------------------------------------------
+
+func TestHandleNewEmojiNotifiesOnce(t *testing.T) {
+	llmClient := &fakeLLM{reply: "yeet :sparkles: energy"}
+	sender := &fakeSender{}
+	n := newTestNotifier(t, llmClient, sender, store.NewMemory(), false)
+
+	n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://emoji.slack.com/x.png"))
+	n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://emoji.slack.com/x.png"))
+
+	msgs := sender.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1 (second event is a duplicate)", len(msgs))
+	}
+	if llmClient.callCount() != 1 {
+		t.Errorf("got %d LLM calls, want 1", llmClient.callCount())
+	}
+	if !strings.Contains(msgs[0].Text, "NEW EMOJI ADDED!") {
+		t.Errorf("message text = %q, want it to announce a new emoji", msgs[0].Text)
+	}
+	if !strings.Contains(msgs[0].Text, "yeet :sparkles: energy") {
+		t.Errorf("message text = %q, want it to carry the LLM sentence", msgs[0].Text)
+	}
+	if len(msgs[0].Attachments) != 1 {
+		t.Fatalf("got %d attachments, want 1", len(msgs[0].Attachments))
+	}
+	if got, want := msgs[0].Attachments[0].ImageURL, "https://emoji.slack.com/x.png?size=512"; got != want {
+		t.Errorf("ImageURL = %q, want %q", got, want)
+	}
+}
+
+// Regression: an alias add carries value "alias:target" rather than a
+// URL. Decorating it with ?size=512 produced a broken ImageURL and Slack
+// rendered an empty attachment.
+func TestHandleNewEmojiAliasSendsNoAttachment(t *testing.T) {
+	llmClient := &fakeLLM{reply: "same energy new name"}
+	sender := &fakeSender{}
+	n := newTestNotifier(t, llmClient, sender, store.NewMemory(), false)
+
+	n.HandleEvent(context.Background(), addEvent(t, "shipit_fast", "alias:shipit"))
+
+	msgs := sender.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1", len(msgs))
+	}
+	if len(msgs[0].Attachments) != 0 {
+		t.Errorf("got attachments %+v, want none for an alias emoji", msgs[0].Attachments)
+	}
+}
+
+// An LLM failure must leave the emoji unknown so a later event retries,
+// rather than silently swallowing it forever.
+func TestHandleNewEmojiRollsBackOnLLMFailure(t *testing.T) {
+	llmClient := &fakeLLM{err: errors.New("model unavailable")}
+	sender := &fakeSender{}
+	st := store.NewMemory()
+	n := newTestNotifier(t, llmClient, sender, st, false)
+
+	n.HandleEvent(context.Background(), addEvent(t, "doomed", "https://x/y.png"))
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Fatalf("got %d messages, want 0", len(msgs))
+	}
+	isNew, err := st.MarkSeen(context.Background(), "doomed")
+	if err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+	if !isNew {
+		t.Error("emoji still marked seen after LLM failure; a retry would be dropped")
+	}
+}
+
+func TestHandleNewEmojiRollsBackOnSlackFailure(t *testing.T) {
+	llmClient := &fakeLLM{reply: "sentence"}
+	sender := &fakeSender{sendErr: errors.New("channel_not_found")}
+	st := store.NewMemory()
+	n := newTestNotifier(t, llmClient, sender, st, false)
+
+	n.HandleEvent(context.Background(), addEvent(t, "doomed", "https://x/y.png"))
+
+	isNew, err := st.MarkSeen(context.Background(), "doomed")
+	if err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+	if !isNew {
+		t.Error("emoji still marked seen after Slack failure; a retry would be dropped")
+	}
+}
+
+// The rollback must survive cancellation of the request context,
+// otherwise a shutdown mid-send strands the emoji as seen-but-never-
+// announced.
+func TestHandleNewEmojiRollsBackWithCancelledContext(t *testing.T) {
+	llmClient := &fakeLLM{reply: "sentence"}
+	sender := &fakeSender{sendErr: context.Canceled}
+	st := store.NewMemory()
+	n := newTestNotifier(t, llmClient, sender, st, false)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	n.HandleEvent(ctx, addEvent(t, "doomed", "https://x/y.png"))
+
+	isNew, err := st.MarkSeen(context.Background(), "doomed")
+	if err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+	if !isNew {
+		t.Error("rollback skipped when request ctx was cancelled")
+	}
+}
+
+// A panic in the handler must not strand the emoji as known, or the
+// sqlite store would suppress every future notification for that name.
+func TestHandleNewEmojiRollsBackOnPanic(t *testing.T) {
+	llmClient := &fakeLLM{panicNow: true}
+	sender := &fakeSender{}
+	st := store.NewMemory()
+	n := newTestNotifier(t, llmClient, sender, st, false)
+
+	func() {
+		// The notifier does not swallow the panic itself (pkg/slack's
+		// worker does); it only rolls back on the way out.
+		defer func() { _ = recover() }()
+		n.HandleEvent(context.Background(), addEvent(t, "boom", "https://x/y.png"))
+	}()
+
+	isNew, err := st.MarkSeen(context.Background(), "boom")
+	if err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+	if !isNew {
+		t.Error("emoji left marked seen after a panic; it would never notify again")
+	}
+}
+
+func TestHandleNewEmojiLogOnlySkipsLLMAndSlack(t *testing.T) {
+	llmClient := &fakeLLM{reply: "should not be requested"}
+	sender := &fakeSender{}
+	st := store.NewMemory()
+	n := newTestNotifier(t, llmClient, sender, st, true)
+
+	n.HandleEvent(context.Background(), addEvent(t, "quiet", "https://x/y.png"))
+
+	if llmClient.callCount() != 0 {
+		t.Errorf("got %d LLM calls in logOnly mode, want 0", llmClient.callCount())
+	}
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages in logOnly mode, want 0", len(msgs))
+	}
+	// logOnly still records the sighting, so it does not re-announce on
+	// every replay.
+	isNew, err := st.MarkSeen(context.Background(), "quiet")
+	if err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+	if isNew {
+		t.Error("logOnly did not record the emoji as seen")
+	}
+}
+
+func TestHandleNewEmojiStoreFailureDoesNotNotify(t *testing.T) {
+	llmClient := &fakeLLM{reply: "sentence"}
+	sender := &fakeSender{}
+	st := &stubStore{EmojiStore: store.NewMemory(), markSeenErr: errors.New("disk gone")}
+	n := newTestNotifier(t, llmClient, sender, st, false)
+
+	n.HandleEvent(context.Background(), addEvent(t, "unwritable", "https://x/y.png"))
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages, want 0 when the store write failed", len(msgs))
+	}
+	if llmClient.callCount() != 0 {
+		t.Errorf("got %d LLM calls, want 0 when the store write failed", llmClient.callCount())
+	}
+}
+
+// --- removal -------------------------------------------------------------
+
+func TestHandleRemovedEmojisForgetsAllNames(t *testing.T) {
+	st := store.NewMemory()
+	sender := &fakeSender{}
+	n := newTestNotifier(t, &fakeLLM{reply: "s"}, sender, st, false)
+
+	for _, name := range []string{"a", "b"} {
+		if _, err := st.MarkSeen(context.Background(), name); err != nil {
+			t.Fatalf("seed MarkSeen: %v", err)
+		}
+	}
+
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "remove", Names: []string{"a", "b"},
+	}, time.Now(), 0))
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages, want 0 (removals are silent)", len(msgs))
+	}
+	for _, name := range []string{"a", "b"} {
+		isNew, err := st.MarkSeen(context.Background(), name)
+		if err != nil {
+			t.Fatalf("MarkSeen: %v", err)
+		}
+		if !isNew {
+			t.Errorf("%q still known after removal; a re-add would not notify", name)
+		}
+	}
+}
+
+// One failing name must not abort the rest of the batch.
+func TestHandleRemovedEmojisContinuesPastFailure(t *testing.T) {
+	st := &stubStore{EmojiStore: store.NewMemory(), markUnknownErr: errors.New("nope")}
+	n := newTestNotifier(t, &fakeLLM{}, &fakeSender{}, st, false)
+
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "remove", Names: []string{"a", "b", "c"},
+	}, time.Now(), 0))
+
+	got := st.ops()
+	want := []string{"MarkUnknown:a", "MarkUnknown:b", "MarkUnknown:c"}
+	if len(got) != len(want) {
+		t.Fatalf("store ops = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("store ops = %v, want %v", got, want)
+			break
+		}
+	}
+}
+
+// --- rename --------------------------------------------------------------
+
+func renameEvent(t *testing.T, oldName, newName, value string) socketmode.Event {
+	t.Helper()
+	return emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "rename",
+		OldName: oldName, NewName: newName, Value: value,
+	}, time.Now(), 0)
+}
+
+func TestHandleRenamedEmojiNotifiesAndForgetsOldName(t *testing.T) {
+	st := store.NewMemory()
+	sender := &fakeSender{}
+	llmClient := &fakeLLM{reply: "unused for renames"}
+	n := newTestNotifier(t, llmClient, sender, st, false)
+
+	if _, err := st.MarkSeen(context.Background(), "old"); err != nil {
+		t.Fatalf("seed MarkSeen: %v", err)
+	}
+
+	n.HandleEvent(context.Background(), renameEvent(t, "old", "new", ""))
+
+	msgs := sender.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1", len(msgs))
+	}
+	if !strings.Contains(msgs[0].Text, "EMOJI RENAMED!") {
+		t.Errorf("message text = %q, want a rename announcement", msgs[0].Text)
+	}
+	if !strings.Contains(msgs[0].Text, "`:old:`") || !strings.Contains(msgs[0].Text, "`:new:`") {
+		t.Errorf("message text = %q, want both names in backticks", msgs[0].Text)
+	}
+	// Rename events carry no image URL, so there is nothing to attach.
+	if len(msgs[0].Attachments) != 0 {
+		t.Errorf("got %d attachments, want 0 when value is empty", len(msgs[0].Attachments))
+	}
+	// A rename does not consult the LLM.
+	if llmClient.callCount() != 0 {
+		t.Errorf("got %d LLM calls for a rename, want 0", llmClient.callCount())
+	}
+
+	isNew, err := st.MarkSeen(context.Background(), "old")
+	if err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+	if !isNew {
+		t.Error("old name still known after rename; re-creating it would not notify")
+	}
+}
+
+func TestHandleRenamedEmojiSkipsDegenerateRenames(t *testing.T) {
+	for _, tc := range []struct{ name, oldName, newName string }{
+		{"empty new name", "old", ""},
+		{"same name", "same", "same"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeSender{}
+			st := &stubStore{EmojiStore: store.NewMemory()}
+			n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+			n.HandleEvent(context.Background(), renameEvent(t, tc.oldName, tc.newName, ""))
+
+			if msgs := sender.messages(); len(msgs) != 0 {
+				t.Errorf("got %d messages, want 0", len(msgs))
+			}
+			if ops := st.ops(); len(ops) != 0 {
+				t.Errorf("store ops = %v, want none", ops)
+			}
+		})
+	}
+}
+
+func TestHandleRenamedEmojiDoesNotNotifyKnownTarget(t *testing.T) {
+	st := store.NewMemory()
+	sender := &fakeSender{}
+	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+	for _, name := range []string{"old", "new"} {
+		if _, err := st.MarkSeen(context.Background(), name); err != nil {
+			t.Fatalf("seed MarkSeen: %v", err)
+		}
+	}
+
+	n.HandleEvent(context.Background(), renameEvent(t, "old", "new", ""))
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages, want 0 when the target name is already known", len(msgs))
+	}
+}
+
+// A failed rename notification must restore both sides, so the store
+// does not end up half-applied.
+func TestHandleRenamedEmojiRollsBackBothSidesOnSlackFailure(t *testing.T) {
+	st := store.NewMemory()
+	sender := &fakeSender{sendErr: errors.New("slack down")}
+	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+	if _, err := st.MarkSeen(context.Background(), "old"); err != nil {
+		t.Fatalf("seed MarkSeen: %v", err)
+	}
+
+	n.HandleEvent(context.Background(), renameEvent(t, "old", "new", ""))
+
+	// oldName restored as known...
+	isNew, err := st.MarkSeen(context.Background(), "old")
+	if err != nil {
+		t.Fatalf("MarkSeen(old): %v", err)
+	}
+	if isNew {
+		t.Error("old name was not restored after the failed rename notification")
+	}
+	// ...and newName rolled back to unknown so a retry still notifies.
+	isNew, err = st.MarkSeen(context.Background(), "new")
+	if err != nil {
+		t.Fatalf("MarkSeen(new): %v", err)
+	}
+	if !isNew {
+		t.Error("new name left marked seen after the failed rename notification")
+	}
+}
+
+// If forgetting the old name fails there is nothing to compensate yet,
+// so the handler must abort before touching the new name.
+func TestHandleRenamedEmojiAbortsWhenOldNameCannotBeRemoved(t *testing.T) {
+	st := &stubStore{EmojiStore: store.NewMemory(), markUnknownErr: errors.New("disk gone")}
+	sender := &fakeSender{}
+	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+	n.HandleEvent(context.Background(), renameEvent(t, "old", "new", ""))
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages, want 0", len(msgs))
+	}
+	for _, op := range st.ops() {
+		if strings.HasPrefix(op, "MarkSeen:") {
+			t.Errorf("store ops = %v, want no MarkSeen after MarkUnknown failed", st.ops())
+			break
+		}
+	}
+}
+
+func TestHandleRenamedEmojiAliasSendsNoAttachment(t *testing.T) {
+	st := store.NewMemory()
+	sender := &fakeSender{}
+	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+	n.HandleEvent(context.Background(), renameEvent(t, "old", "new", "alias:other"))
+
+	msgs := sender.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1", len(msgs))
+	}
+	if len(msgs[0].Attachments) != 0 {
+		t.Errorf("got attachments %+v, want none for an alias value", msgs[0].Attachments)
+	}
+}
+
+// --- event filtering -----------------------------------------------------
+
+func TestHandleEventDropsRetriedEvents(t *testing.T) {
+	sender := &fakeSender{}
+	llmClient := &fakeLLM{reply: "s"}
+	n := newTestNotifier(t, llmClient, sender, store.NewMemory(), false)
+
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "add", Name: "dupe", Value: "https://x/y.png",
+	}, time.Now(), 1))
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages, want 0 for a Slack redelivery", len(msgs))
+	}
+	if llmClient.callCount() != 0 {
+		t.Errorf("got %d LLM calls, want 0 for a Slack redelivery", llmClient.callCount())
+	}
+}
+
+// Regression: an age-based filter used to sit on this path. Because
+// handling happens on a worker, the age it measured included queue
+// latency, so the tail of a large emoji-pack upload was acked to Slack
+// and then silently discarded. An event with an old Slack timestamp must
+// still be announced.
+func TestHandleEventProcessesEventDelayedInQueue(t *testing.T) {
+	sender := &fakeSender{}
+	llmClient := &fakeLLM{reply: "still worth announcing"}
+	n := newTestNotifier(t, llmClient, sender, store.NewMemory(), false)
+
+	// Slack emitted this ten minutes ago; it waited that long behind
+	// other work in its partition queue.
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "add", Name: "tail_of_burst", Value: "https://x/y.png",
+	}, time.Now().Add(-10*time.Minute), 0))
+
+	if msgs := sender.messages(); len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1: a queued event must not be discarded for being old", len(msgs))
+	}
+}
+
+func TestHandleEventIgnoresIrrelevantEvents(t *testing.T) {
+	sender := &fakeSender{}
+	llmClient := &fakeLLM{reply: "s"}
+	n := newTestNotifier(t, llmClient, sender, store.NewMemory(), false)
+
+	// Unknown subtype, non-EventsAPI type, malformed payload, and a
+	// non-emoji inner event must all be inert rather than panicking.
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "who_knows", Name: "x",
+	}, time.Now(), 0))
+	n.HandleEvent(context.Background(), socketmode.Event{Type: socketmode.EventTypeHello})
+	n.HandleEvent(context.Background(), socketmode.Event{
+		Type:    socketmode.EventTypeEventsAPI,
+		Request: &socketmode.Request{Payload: []byte("{not json")},
+	})
+	n.HandleEvent(context.Background(), socketmode.Event{
+		Type:    socketmode.EventTypeEventsAPI,
+		Request: &socketmode.Request{Payload: []byte(`{"event_time":0}`)},
+		Data: slackevents.EventsAPIEvent{
+			Type:       slackevents.CallbackEvent,
+			InnerEvent: slackevents.EventsAPIInnerEvent{Type: "message", Data: &slackevents.MessageEvent{}},
+		},
+	})
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages, want 0", len(msgs))
+	}
+}
+
+// --- sync ----------------------------------------------------------------
+
+func TestSyncReconcilesWorkspaceWithoutNotifying(t *testing.T) {
+	st := store.NewMemory()
+	sender := &fakeSender{emojis: map[string]string{"a": "https://x/a.png", "b": "alias:a"}}
+	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+	n.Sync(context.Background())
+
+	if msgs := sender.messages(); len(msgs) != 0 {
+		t.Errorf("got %d messages, want 0 (sync never notifies)", len(msgs))
+	}
+	for _, name := range []string{"a", "b"} {
+		isNew, err := st.MarkSeen(context.Background(), name)
+		if err != nil {
+			t.Fatalf("MarkSeen: %v", err)
+		}
+		if isNew {
+			t.Errorf("%q not absorbed by Sync", name)
+		}
+	}
+}
+
+// A listing failure must not be recorded as a successful sync, or the
+// throttle would suppress the retry.
+func TestSyncFailureLeavesStoreUnsyncedSoReconnectRetries(t *testing.T) {
+	sender := &fakeSender{listErr: errors.New("emoji.list unavailable")}
+	n := newTestNotifier(t, &fakeLLM{}, sender, store.NewMemory(), false)
+
+	n.Sync(context.Background())
+
+	n.mu.Lock()
+	last := n.lastSyncAt
+	n.mu.Unlock()
+	if !last.IsZero() {
+		t.Errorf("lastSyncAt = %v, want zero after a failed sync", last)
+	}
+
+	// The next reconcile request must therefore actually run.
+	n.syncIfStale(context.Background())
+	if got := sender.calls(); got != 2 {
+		t.Errorf("got %d ListEmojis calls, want 2 (the retry was throttled out)", got)
+	}
+}
+
+// An empty listing is "no information", not an empty workspace.
+func TestSyncEmptyListingDoesNotReconcile(t *testing.T) {
+	st := store.NewMemory()
+	sender := &fakeSender{emojis: map[string]string{}}
+	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+	if _, err := st.MarkSeen(context.Background(), "existing"); err != nil {
+		t.Fatalf("seed MarkSeen: %v", err)
+	}
+
+	n.Sync(context.Background())
+
+	if isNew, err := st.MarkSeen(context.Background(), "existing"); err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	} else if isNew {
+		t.Error("known state was wiped by an empty emoji.list response")
+	}
+	n.mu.Lock()
+	last := n.lastSyncAt
+	n.mu.Unlock()
+	if !last.IsZero() {
+		t.Error("an empty listing was recorded as a successful sync")
+	}
+}
+
+func TestSyncIfStaleThrottlesRecentSyncs(t *testing.T) {
+	sender := &fakeSender{emojis: map[string]string{"a": "https://x/a.png"}}
+	n := newTestNotifier(t, &fakeLLM{}, sender, store.NewMemory(), false)
+
+	now := time.Now()
+	setClock(n, func() time.Time { return now })
+
+	n.Sync(context.Background()) // bootstrap: unconditional
+	if got := sender.calls(); got != 1 {
+		t.Fatalf("got %d ListEmojis calls, want 1", got)
+	}
+
+	// Immediately afterwards — this is the boot-time Connected event.
+	n.syncIfStale(context.Background())
+	if got := sender.calls(); got != 1 {
+		t.Errorf("got %d ListEmojis calls, want 1 (reconnect should be throttled)", got)
+	}
+
+	// Still inside the window.
+	now = now.Add(minSyncInterval - time.Second)
+	n.syncIfStale(context.Background())
+	if got := sender.calls(); got != 1 {
+		t.Errorf("got %d ListEmojis calls, want 1 (still inside the throttle window)", got)
+	}
+
+	// Past the window: a genuine reconnect reconciles.
+	now = now.Add(2 * time.Second)
+	n.syncIfStale(context.Background())
+	if got := sender.calls(); got != 2 {
+		t.Errorf("got %d ListEmojis calls, want 2 (throttle window elapsed)", got)
+	}
+}
+
+func TestConnectedEventTriggersSyncViaWorker(t *testing.T) {
+	signal := make(chan struct{}, 1)
+	sender := &fakeSender{
+		emojis:     map[string]string{"a": "https://x/a.png"},
+		listSignal: signal,
+	}
+	n := newTestNotifier(t, &fakeLLM{}, sender, store.NewMemory(), false)
+
+	n.HandleEvent(context.Background(), socketmode.Event{Type: socketmode.EventTypeConnected})
+
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Connected event did not trigger a reconcile")
+	}
+}
+
+func TestRequestSyncCoalescesBurst(t *testing.T) {
+	n := &Notifier{syncTrigger: make(chan struct{}, 1), now: time.Now}
+	for range 10 {
+		n.requestSync()
+	}
+	if got := len(n.syncTrigger); got != 1 {
+		t.Errorf("queued %d sync requests, want 1 (a burst must coalesce)", got)
+	}
+}
+
+func TestShutdownIsIdempotentAndDrains(t *testing.T) {
+	n := New(&fakeLLM{}, &fakeSender{}, store.NewMemory(), false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := n.Shutdown(ctx); err != nil {
+		t.Fatalf("first Shutdown: %v", err)
+	}
+	if err := n.Shutdown(ctx); err != nil {
+		t.Errorf("second Shutdown: %v", err)
+	}
+}
+
+// --- pure helpers --------------------------------------------------------
+
+func TestAppendSize(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"https://x/y.png", "https://x/y.png?size=512"},
+		{"https://x/y.png?v=2", "https://x/y.png?v=2&size=512"},
+	} {
+		if got := appendSize(tc.in); got != tc.want {
+			t.Errorf("appendSize(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestEmojiAttachment(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		wantCount   int
+	}{
+		{"url", "https://x/y.png", 1},
+		{"empty", "", 0},
+		{"alias", "alias:other", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := emojiAttachment(tc.value, "n")
+			if len(got) != tc.wantCount {
+				t.Errorf("emojiAttachment(%q) = %+v, want %d attachments", tc.value, got, tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestSanitizeForSlackNeutralizesBroadcasts(t *testing.T) {
+	for _, tc := range []struct{ name, in string }{
+		{"channel", "hey <!channel> look"},
+		{"here", "hey <!here> look"},
+		{"everyone", "hey <!everyone> look"},
+		{"user mention", "hey <@U012ABCDEF> look"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeForSlack(tc.in)
+			if got == tc.in {
+				t.Errorf("sanitizeForSlack(%q) returned it unchanged", tc.in)
+			}
+			if !strings.Contains(got, "\u200b") {
+				t.Errorf("sanitizeForSlack(%q) = %q, want a zero-width space inserted", tc.in, got)
+			}
+		})
+	}
+}
+
+func TestSanitizeForSlackLeavesOrdinaryTextAlone(t *testing.T) {
+	in := "this :sparkles: is fine and <https://example.com|linked>"
+	if got := sanitizeForSlack(in); got != in {
+		t.Errorf("sanitizeForSlack(%q) = %q, want it unchanged", in, got)
+	}
+}
+
+// An LLM that emits a broadcast token must not produce a real ping.
+func TestHandleNewEmojiSanitizesLLMOutput(t *testing.T) {
+	llmClient := &fakeLLM{reply: "<!channel> new emoji just dropped"}
+	sender := &fakeSender{}
+	n := newTestNotifier(t, llmClient, sender, store.NewMemory(), false)
+
+	n.HandleEvent(context.Background(), addEvent(t, "ping", "https://x/y.png"))
+
+	msgs := sender.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1", len(msgs))
+	}
+	if strings.Contains(msgs[0].Text, "<!channel>") {
+		t.Errorf("message text = %q, want the broadcast token neutralized", msgs[0].Text)
+	}
+}
+
+// --- partition key -------------------------------------------------------
+
+func TestPartitionKeyExtractsEmojiName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   *slackevents.EmojiChangedEvent
+		want string
+	}{
+		{
+			name: "add uses the name",
+			ev:   &slackevents.EmojiChangedEvent{Subtype: "add", Name: "party_parrot"},
+			want: "party_parrot",
+		},
+		{
+			name: "rename uses the old name",
+			ev:   &slackevents.EmojiChangedEvent{Subtype: "rename", OldName: "old", NewName: "new"},
+			want: "old",
+		},
+		{
+			name: "remove uses the first name",
+			ev:   &slackevents.EmojiChangedEvent{Subtype: "remove", Names: []string{"a", "b"}},
+			want: "a",
+		},
+		{
+			name: "no usable name",
+			ev:   &slackevents.EmojiChangedEvent{Subtype: "add"},
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PartitionKey(emojiEvent(t, tc.ev, time.Now(), 0))
+			if got != tc.want {
+				t.Errorf("PartitionKey = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// An add and a remove for the same emoji must share a partition, or the
+// pool could announce an emoji that was already deleted.
+func TestPartitionKeyGroupsAddAndRemoveForSameEmoji(t *testing.T) {
+	add := PartitionKey(addEvent(t, "shipit", "https://x/y.png"))
+	remove := PartitionKey(emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Subtype: "remove", Names: []string{"shipit"},
+	}, time.Now(), 0))
+
+	if add == "" {
+		t.Fatal("PartitionKey(add) = \"\", want the emoji name")
+	}
+	if add != remove {
+		t.Errorf("add key %q != remove key %q; they would land on different workers", add, remove)
+	}
+}
+
+// Lifecycle and unrelated events carry no ordering requirement.
+func TestPartitionKeyEmptyForNonEmojiEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		evt  socketmode.Event
+	}{
+		{"connected", socketmode.Event{Type: socketmode.EventTypeConnected}},
+		{"hello", socketmode.Event{Type: socketmode.EventTypeHello}},
+		{"events api with wrong data", socketmode.Event{
+			Type: socketmode.EventTypeEventsAPI,
+			Data: "not an EventsAPIEvent",
+		}},
+		{"non-emoji inner event", socketmode.Event{
+			Type: socketmode.EventTypeEventsAPI,
+			Data: slackevents.EventsAPIEvent{
+				Type:       slackevents.CallbackEvent,
+				InnerEvent: slackevents.EventsAPIInnerEvent{Type: "message", Data: &slackevents.MessageEvent{}},
+			},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PartitionKey(tc.evt); got != "" {
+				t.Errorf("PartitionKey = %q, want \"\"", got)
+			}
+		})
+	}
+}
+
+// recordingStore captures the arguments Reconcile was called with.
+type recordingStore struct {
+	store.EmojiStore
+	mu       sync.Mutex
+	names    []string
+	listedAt time.Time
+	called   bool
+}
+
+func (r *recordingStore) Reconcile(ctx context.Context, names []string, listedAt time.Time) error {
+	r.mu.Lock()
+	r.names, r.listedAt, r.called = names, listedAt, true
+	r.mu.Unlock()
+	return r.EmojiStore.Reconcile(ctx, names, listedAt)
+}
+
+func (r *recordingStore) snapshot() (bool, time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.called, r.listedAt
+}
+
+// listedAt must be captured before emoji.list is called, not after.
+// Taking it afterwards would leave the very window the guard exists to
+// close: an emoji added during the call would look older than the
+// listing and be pruned.
+func TestSyncCapturesListedAtBeforeListing(t *testing.T) {
+	st := &recordingStore{EmojiStore: store.NewMemory()}
+	sender := &fakeSender{emojis: map[string]string{"a": "https://x/a.png"}}
+	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
+
+	before := time.Now()
+	// Make the listing take real time, so a listedAt captured after the
+	// call is clearly distinguishable from one captured before it.
+	sender.mu.Lock()
+	sender.emojis = map[string]string{"a": "https://x/a.png"}
+	sender.mu.Unlock()
+
+	n.Sync(context.Background())
+	after := time.Now()
+
+	called, listedAt := st.snapshot()
+	if !called {
+		t.Fatal("Sync did not call Reconcile")
+	}
+	if listedAt.Before(before) || listedAt.After(after) {
+		t.Errorf("listedAt %v outside the Sync window [%v, %v]", listedAt, before, after)
+	}
+}
+
+// End-to-end version of the prune race: the add lands *while* the
+// listing is in flight, so the listing cannot contain it. The emoji has
+// already been announced by the time Reconcile runs, and pruning it
+// would make a Slack replay announce it a second time.
+func TestSyncDoesNotPruneEmojiAnnouncedDuringListing(t *testing.T) {
+	st := store.NewMemory()
+	llmClient := &fakeLLM{reply: "fresh drop"}
+	entered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	sender := &fakeSender{
+		emojis:     map[string]string{"preexisting": "https://x/p.png"},
+		listSignal: entered,
+		listGate:   gate,
+	}
+	n := newTestNotifier(t, llmClient, sender, st, false)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.Sync(context.Background())
+	}()
+
+	// Wait until emoji.list is in flight, i.e. the snapshot instant has
+	// passed, then announce a brand new emoji.
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ListEmojis was never called")
+	}
+	n.HandleEvent(context.Background(), addEvent(t, "fresh", "https://x/f.png"))
+	if msgs := sender.messages(); len(msgs) != 1 {
+		t.Fatalf("got %d messages, want 1", len(msgs))
+	}
+
+	// Let the listing (which predates "fresh") complete and reconcile.
+	close(gate)
+	<-done
+
+	// A Slack replay of the add must still be recognised as a duplicate.
+	n.HandleEvent(context.Background(), addEvent(t, "fresh", "https://x/f.png"))
+	if msgs := sender.messages(); len(msgs) != 1 {
+		t.Errorf("got %d messages, want 1; the reconcile pruned an emoji announced during the listing", len(msgs))
+	}
+}

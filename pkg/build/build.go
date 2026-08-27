@@ -1,10 +1,8 @@
 package build
 
 import (
-	"bytes"
 	"fmt"
 	"runtime/debug"
-	"text/template"
 )
 
 var (
@@ -12,17 +10,11 @@ var (
 	Date    = ""
 )
 
-const versionTpl = `
-Version:    {{ .Version }}
-SHA:        {{ .Commit }}
-Built On:   {{ .Date }}`
-
 func getStringOrNotAvailable(value string) string {
 	if value != "" {
 		return value
-	} else {
-		return "(n/a)"
 	}
+	return "(n/a)"
 }
 
 func getCommitSHA() string {
@@ -43,28 +35,10 @@ func PrintVersion() {
 }
 
 // PrintLongVersion outputs the full version info
-func PrintLongVersion() error {
-	data := struct {
-		Version string
-		Commit  string
-		Date    string
-	}{
-		Version: getStringOrNotAvailable(Version),
-		Commit:  getCommitSHA(),
-		Date:    getStringOrNotAvailable(Date),
-	}
-
-	var tpl bytes.Buffer
-
-	t, err := template.New("build").Parse(versionTpl)
-	if err != nil {
-		return err
-	}
-
-	if err := t.Execute(&tpl, data); err != nil {
-		return err
-	}
-
-	fmt.Println(tpl.String())
-	return nil
+func PrintLongVersion() {
+	fmt.Printf("\nVersion:    %s\nSHA:        %s\nBuilt On:   %s\n",
+		getStringOrNotAvailable(Version),
+		getStringOrNotAvailable(getCommitSHA()),
+		getStringOrNotAvailable(Date),
+	)
 }

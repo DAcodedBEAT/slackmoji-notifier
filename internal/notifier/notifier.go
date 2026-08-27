@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -20,10 +19,6 @@ import (
 )
 
 const (
-	// eventThreshold discards events whose Slack-reported timestamp is
-	// this far in the past; the socket layer re-sends emoji_changed
-	// callbacks aggressively.
-	eventThreshold = 1 * time.Minute
 	// eventTimeout bounds a single LLM+Slack round trip so a stalled
 	// provider can't wedge the event dispatcher.
 	eventTimeout = 30 * time.Second
@@ -34,6 +29,12 @@ const (
 	// with thousands of emojis and slow storage may need more than the
 	// per-event budget, so sync gets its own detached ctx.
 	syncTimeout = 2 * time.Minute
+	// minSyncInterval throttles reconciliation. Slack recycles socket
+	// mode connections routinely (it sends disconnect/refresh_requested),
+	// and emoji.list is a tier-2 method (~20 req/min). Without a floor,
+	// a reconnect storm burns the rate limit budget re-reading state the
+	// store already has. Bootstrap calls Sync directly to bypass it.
+	minSyncInterval = 5 * time.Minute
 )
 
 // slackSender is the narrow surface the notifier needs from the slack
@@ -64,11 +65,22 @@ type Notifier struct {
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
 
-	// firstConnectedSeen skips reconciliation on the very first
-	// EventTypeConnected because cmd/listen runs Sync synchronously
-	// before ListenForEvents. Subsequent Connected events are treated
-	// as reconnects and do trigger a sync.
-	firstConnectedSeen atomic.Bool
+	// mu guards lastSyncAt.
+	mu sync.Mutex
+	// lastSyncAt is the time of the last *successful* reconciliation,
+	// zero if none has succeeded yet. The minSyncInterval throttle
+	// reads it, which also handles two cases that used to need their
+	// own flag:
+	//   - The first EventTypeConnected arrives immediately after the
+	//     bootstrap Sync in cmd/listen, so the throttle skips it
+	//     rather than reconciling twice on boot.
+	//   - If that bootstrap Sync *failed*, lastSyncAt is still zero,
+	//     so the first Connected does reconcile instead of leaving the
+	//     store unreconciled until some later reconnect.
+	lastSyncAt time.Time
+	// now is the clock, swappable in tests via setClock. Guarded by mu
+	// because the sync worker reads it from its own goroutine.
+	now func() time.Time
 }
 
 // New constructs a Notifier and starts its single background sync
@@ -84,6 +96,7 @@ func New(llmClient llm.LLMClient, slackClient slackSender, emojiStore store.Emoj
 		syncTrigger:    make(chan struct{}, 1),
 		shutdownCtx:    sctx,
 		shutdownCancel: scancel,
+		now:            time.Now,
 	}
 	n.syncWG.Add(1)
 	go n.syncWorker()
@@ -115,13 +128,10 @@ func (n *Notifier) HandleEvent(ctx context.Context, event socketmode.Event) {
 	log.Debug().Str("type", string(event.Type)).Msg("notifier received event")
 
 	if event.Type == socketmode.EventTypeConnected {
-		// Skip the first Connected: cmd/listen runs bootstrap Sync
-		// synchronously before ListenForEvents, so the first Connected
-		// arriving here is the completion of that expected boot flow,
-		// not a reconnect. Subsequent Connected events are reconnects.
-		if !n.firstConnectedSeen.Swap(true) {
-			return
-		}
+		// Reconnects should reconcile, but the minSyncInterval throttle
+		// in the worker decides whether this one actually needs to —
+		// the boot-time Connected lands right after cmd/listen's
+		// bootstrap Sync and is throttled out.
 		n.requestSync()
 		return
 	}
@@ -129,6 +139,41 @@ func (n *Notifier) HandleEvent(ctx context.Context, event socketmode.Event) {
 	ctx, cancel := context.WithTimeout(ctx, eventTimeout)
 	defer cancel()
 	n.handleSocketModeEvent(ctx, event)
+}
+
+// PartitionKey is the slack.PartitionKeyFunc for emoji events. Events
+// touching the same emoji must be handled in arrival order — Slack can
+// emit an add and a remove for one name back to back, and handling
+// those out of order would announce an emoji that no longer exists.
+//
+// Best effort by design: a single key cannot express every relationship.
+// A rename touches two names but is keyed on the old one, and a bulk
+// remove is keyed on its first name, so those are only ordered against
+// events for that one name. Both are far rarer than the add/remove case
+// this exists to serialize.
+//
+// An empty return means the event carries no ordering requirement.
+func PartitionKey(event socketmode.Event) string {
+	if event.Type != socketmode.EventTypeEventsAPI {
+		return ""
+	}
+	eventsAPIEvent, ok := event.Data.(slackevents.EventsAPIEvent)
+	if !ok {
+		return ""
+	}
+	ev, ok := eventsAPIEvent.InnerEvent.Data.(*slackevents.EmojiChangedEvent)
+	if !ok {
+		return ""
+	}
+	switch {
+	case ev.Name != "":
+		return ev.Name
+	case ev.OldName != "":
+		return ev.OldName
+	case len(ev.Names) > 0:
+		return ev.Names[0]
+	}
+	return ""
 }
 
 // requestSync enqueues a reconcile. Rapid reconnects coalesce to a
@@ -151,18 +196,46 @@ func (n *Notifier) syncWorker() {
 		case <-n.shutdownCtx.Done():
 			return
 		case <-n.syncTrigger:
-			n.Sync(n.shutdownCtx)
+			n.syncIfStale(n.shutdownCtx)
 		}
 	}
 }
 
-// Sync fetches the workspace's current emoji list and absorbs it into
-// the store without notifying. Failures are logged and swallowed: the
-// bot must still run even if emoji.list is unavailable.
+// clock returns the current time through the swappable clock.
+func (n *Notifier) clock() time.Time {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.now()
+}
+
+// syncIfStale runs Sync unless a successful reconciliation happened
+// within minSyncInterval. See minSyncInterval for why.
+func (n *Notifier) syncIfStale(ctx context.Context) {
+	n.mu.Lock()
+	last, now := n.lastSyncAt, n.now()
+	n.mu.Unlock()
+
+	if !last.IsZero() {
+		if age := now.Sub(last); age < minSyncInterval {
+			log.Debug().Dur("since_last_sync", age).Msg("skipping reconciliation; last sync is recent")
+			return
+		}
+	}
+	n.Sync(ctx)
+}
+
+// Sync fetches the workspace's current emoji list and reconciles the
+// store against it without notifying. Failures are logged and
+// swallowed: the bot must still run even if emoji.list is unavailable.
+// Callers that want the minSyncInterval throttle applied should go
+// through requestSync instead.
 func (n *Notifier) Sync(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 	defer cancel()
 
+	// Captured before the call so that anything written while the
+	// listing is in flight is protected from the prune below.
+	listedAt := n.clock()
 	emojis, err := n.slackClient.ListEmojis(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -172,17 +245,31 @@ func (n *Notifier) Sync(ctx context.Context) {
 		return
 	}
 
+	// An empty listing means "no information", not "workspace has no
+	// emojis" — Slack has been known to return an empty map on partial
+	// failures. Reconcile treats it as a no-op, but bail early so we
+	// don't record a bogus successful sync time.
+	if len(emojis) == 0 {
+		log.Warn().Msg("emoji.list returned no emojis; skipping reconciliation")
+		return
+	}
+
 	names := make([]string, 0, len(emojis))
 	for name := range emojis {
 		names = append(names, name)
 	}
-	if err := n.store.AbsorbSeen(ctx, names); err != nil {
+	if err := n.store.Reconcile(ctx, names, listedAt); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
-		log.Error().Err(err).Msg("failed to absorb emojis into store during sync")
+		log.Error().Err(err).Msg("failed to reconcile emojis into store during sync")
 		return
 	}
+
+	n.mu.Lock()
+	n.lastSyncAt = n.now()
+	n.mu.Unlock()
+
 	log.Info().Int("total", len(names)).Msg("emoji reconciliation complete")
 }
 
@@ -214,12 +301,23 @@ func (n *Notifier) handleSocketModeEvent(ctx context.Context, event socketmode.E
 		return
 	}
 
-	// Slack replays emoji_changed events aggressively; drop anything
-	// older than the threshold or explicitly marked as a retry.
-	if age := time.Since(time.Unix(payload.EventTime, 0)); age > eventThreshold {
-		log.Debug().Str("event_id", payload.EventID).Str("emoji", ev.Name).Dur("age", age).Msg("ignoring old event")
-		return
-	}
+	// There is deliberately no age-based filter here. An earlier version
+	// dropped events whose Slack timestamp was over a minute old, to
+	// suppress the redelivery storm caused by never acking. pkg/slack
+	// acks properly now, and because handling happens on a worker rather
+	// than inline, an age check measures queue latency as much as
+	// staleness: draining a large emoji-pack upload pushed the tail of
+	// the burst past the cutoff and silently discarded it.
+	//
+	// Genuine duplicates are still covered twice over: Slack marks
+	// redeliveries with retry_attempt, and MarkSeen dedupes anything
+	// that slips through.
+	log.Debug().
+		Str("event_id", payload.EventID).
+		Str("emoji", ev.Name).
+		Dur("age", time.Since(time.Unix(payload.EventTime, 0))).
+		Msg("handling emoji event")
+
 	if payload.RetryAttempt > 0 {
 		log.Debug().Str("event_id", payload.EventID).Str("emoji", ev.Name).Int("retry", payload.RetryAttempt).Msg("ignoring retry")
 		return
@@ -246,7 +344,7 @@ func (n *Notifier) handleSocketModeEvent(ctx context.Context, event socketmode.E
 
 func (n *Notifier) handleRemovedEmojis(ctx context.Context, names []string) {
 	for _, name := range names {
-		if err := n.store.MarkRemoved(ctx, name); err != nil {
+		if err := n.store.MarkUnknown(ctx, name); err != nil {
 			log.Error().Err(err).Str("emoji", name).Msg("failed to mark emoji removed")
 			continue
 		}
@@ -256,7 +354,7 @@ func (n *Notifier) handleRemovedEmojis(ctx context.Context, names []string) {
 
 // handleRenamedEmoji forgets the old name and, if the new name hasn't
 // been seen before, posts a rename-specific message. On send failure
-// both the newName MarkSeen and the oldName MarkRemoved are rolled
+// both the newName MarkSeen and the oldName MarkUnknown are rolled
 // back so the store stays consistent and a Slack retry can be handled
 // on the next event.
 func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, value string) {
@@ -265,7 +363,7 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 		return
 	}
 	if oldName != "" {
-		if err := n.store.MarkRemoved(ctx, oldName); err != nil {
+		if err := n.store.MarkUnknown(ctx, oldName); err != nil {
 			log.Error().Err(err).Str("emoji", oldName).Msg("failed to mark renamed emoji removed; aborting rename to avoid inconsistent state")
 			return
 		}
@@ -286,36 +384,27 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 	// From here on the store is half-applied (old removed, new seen).
 	// A panic below would strand both names in the sqlite store
 	// forever. Roll back both sides on panic.
-	notified := false
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error().Interface("panic", r).Str("old_name", oldName).Str("new_name", newName).Msg("handleRenamedEmoji panicked; rolling back")
 			n.rollbackMarkSeen(ctx, newName, "panic")
 			n.restoreMarkSeen(ctx, oldName, "panic")
-			return
 		}
-		_ = notified
 	}()
 
 	log.Info().Str("old_name", oldName).Str("new_name", newName).Msg("handling emoji rename")
 	if n.logOnly {
-		notified = true
 		return
 	}
 
 	// Emoji shortcodes are wrapped in backticks so Slack renders the
 	// literal name as monospaced text; showing the old/new names is
-	// the whole point of a rename notification. Rename events don't
-	// carry the image URL (it hasn't changed), so skip the attachment
-	// entirely rather than build a broken URL.
+	// the whole point of a rename notification. Rename events usually
+	// don't carry the image URL (it hasn't changed), in which case
+	// emojiAttachment returns nil and we send text only.
 	msg := slack.MessageContent{
-		Text: fmt.Sprintf("*EMOJI RENAMED!*\n`:%s:` was renamed to `:%s:`", oldName, newName),
-	}
-	if value != "" {
-		msg.Attachments = []slack.Attachment{{
-			ImageURL: appendSize(value),
-			Text:     newName,
-		}}
+		Text:        fmt.Sprintf("*EMOJI RENAMED!*\n`:%s:` was renamed to `:%s:`", oldName, newName),
+		Attachments: emojiAttachment(value, newName),
 	}
 	if err := n.slackClient.SendMessage(ctx, msg); err != nil {
 		log.Error().Err(err).Msg("failed to send rename message to Slack")
@@ -324,12 +413,10 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 		// cancellation doesn't skip them.
 		n.rollbackMarkSeen(ctx, newName, "slack")
 		n.restoreMarkSeen(ctx, oldName, "slack")
-		return
 	}
-	notified = true
 }
 
-// restoreMarkSeen re-marks name as known, used to undo a MarkRemoved
+// restoreMarkSeen re-marks name as known, used to undo a MarkUnknown
 // when a subsequent step in a multi-write flow fails. Detaches from
 // parent ctx so a cancelled request context doesn't skip the fixup.
 func (n *Notifier) restoreMarkSeen(parent context.Context, name, reason string) {
@@ -359,18 +446,10 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 	// never announced" tombstone in the sqlite store (memory store
 	// hides this on restart). Roll back on panic so the next event
 	// for the same name can retry.
-	notified := false
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error().Interface("panic", r).Str("emoji", name).Msg("handleNewEmoji panicked; rolling back MarkSeen")
 			n.rollbackMarkSeen(ctx, name, "panic")
-			return
-		}
-		if !notified {
-			// Reserved for future error paths that forget to rollback.
-			// Today every early return before send already rolls back
-			// or is a benign no-op (logOnly, isNew=false).
-			return
 		}
 	}()
 
@@ -378,11 +457,10 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 
 	if n.logOnly {
 		log.Info().Str("emoji", name).Msg("logOnly: skipping LLM and Slack send")
-		notified = true // no send attempted; not a rollback candidate
 		return
 	}
 
-	sentence, err := n.llmClient.GenerateCompletion(ctx, "emoji name: "+name, false)
+	sentence, err := n.llmClient.GenerateCompletion(ctx, "emoji name: "+name)
 	if err != nil {
 		log.Error().Err(err).Msg("failed to generate sentence")
 		n.rollbackMarkSeen(ctx, name, "llm")
@@ -390,11 +468,8 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 	}
 
 	messageContent := slack.MessageContent{
-		Text: fmt.Sprintf("*NEW EMOJI ADDED!*\n*Example Usage:*\n%s", sanitizeForSlack(sentence)),
-		Attachments: []slack.Attachment{{
-			ImageURL: appendSize(value),
-			Text:     name,
-		}},
+		Text:        fmt.Sprintf("*NEW EMOJI ADDED!*\n*Example Usage:*\n%s", sanitizeForSlack(sentence)),
+		Attachments: emojiAttachment(value, name),
 	}
 
 	if err := n.slackClient.SendMessage(ctx, messageContent); err != nil {
@@ -402,8 +477,25 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 		n.rollbackMarkSeen(ctx, name, "slack")
 		return
 	}
-	notified = true
 	log.Debug().Str("emoji", name).Msg("message sent")
+}
+
+// emojiAttachment builds the image attachment for an emoji_changed
+// value, or nil when there is nothing renderable.
+//
+// Slack sets value to "alias:target" when the new emoji is an alias of
+// an existing one rather than an uploaded image. That is not a URL, so
+// decorating it with a size parameter produced a broken ImageURL and
+// Slack rendered an empty attachment. Skip the attachment in that case;
+// the message text still names the emoji, which Slack renders inline.
+func emojiAttachment(value, name string) []slack.Attachment {
+	if value == "" || strings.HasPrefix(value, "alias:") {
+		return nil
+	}
+	return []slack.Attachment{{
+		ImageURL: appendSize(value),
+		Text:     name,
+	}}
 }
 
 func appendSize(url string) string {
@@ -441,7 +533,15 @@ func sanitizeForSlack(s string) string {
 func (n *Notifier) rollbackMarkSeen(parent context.Context, name, reason string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), rollbackTimeout)
 	defer cancel()
-	if err := n.store.Unmark(ctx, name); err != nil {
+	if err := n.store.MarkUnknown(ctx, name); err != nil {
 		log.Error().Err(err).Str("emoji", name).Str("reason", reason).Msg("rollback failed; emoji stuck as seen")
 	}
+}
+
+// setClock swaps the clock under the lock. Test-only; production code
+// uses the time.Now installed by New.
+func setClock(n *Notifier, fn func() time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.now = fn
 }

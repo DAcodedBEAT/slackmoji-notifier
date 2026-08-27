@@ -14,7 +14,7 @@ import (
 
 // LLMClient defines the methods that an LLM client should implement
 type LLMClient interface {
-	GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error)
+	GenerateCompletion(ctx context.Context, message string) (string, error)
 }
 
 type GoAIClient struct {
@@ -26,54 +26,50 @@ type GoAIClient struct {
 // NewOpenAIClient creates a new OpenAI LLM client. baseURL is optional;
 // pass a non-empty value to target any OpenAI-compatible endpoint
 // (e.g. Groq, DeepSeek, OpenRouter, Together, vLLM, LM Studio).
-func NewOpenAIClient(apiKey, modelName, baseURL, systemPrompt string, maxTokens int) (*GoAIClient, error) {
+func NewOpenAIClient(apiKey, modelName, baseURL, systemPrompt string, maxTokens int) *GoAIClient {
 	opts := []openai.Option{openai.WithAPIKey(apiKey)}
 	if baseURL != "" {
 		opts = append(opts, openai.WithBaseURL(baseURL))
 	}
-	model := openai.Chat(modelName, opts...)
 	return &GoAIClient{
-		model:        model,
+		model:        openai.Chat(modelName, opts...),
 		systemPrompt: systemPrompt,
 		maxTokens:    maxTokens,
-	}, nil
+	}
 }
 
 // NewAnthropicClient creates a new Anthropic LLM client
-func NewAnthropicClient(apiKey, modelName, systemPrompt string, maxTokens int) (*GoAIClient, error) {
-	model := anthropic.Chat(modelName, anthropic.WithAPIKey(apiKey))
+func NewAnthropicClient(apiKey, modelName, systemPrompt string, maxTokens int) *GoAIClient {
 	return &GoAIClient{
-		model:        model,
+		model:        anthropic.Chat(modelName, anthropic.WithAPIKey(apiKey)),
 		systemPrompt: systemPrompt,
 		maxTokens:    maxTokens,
-	}, nil
+	}
 }
 
 // NewGoogleAIClient creates a new Google AI LLM client
-func NewGoogleAIClient(apiKey, modelName, systemPrompt string, maxTokens int) (*GoAIClient, error) {
-	model := google.Chat(modelName, google.WithAPIKey(apiKey))
+func NewGoogleAIClient(apiKey, modelName, systemPrompt string, maxTokens int) *GoAIClient {
 	return &GoAIClient{
-		model:        model,
+		model:        google.Chat(modelName, google.WithAPIKey(apiKey)),
 		systemPrompt: systemPrompt,
 		maxTokens:    maxTokens,
-	}, nil
+	}
 }
 
 // NewOllamaClient creates a new Ollama LLM client
-func NewOllamaClient(modelName, ollamaBaseURL, systemPrompt string) (*GoAIClient, error) {
+func NewOllamaClient(modelName, ollamaBaseURL, systemPrompt string) *GoAIClient {
 	var opts []ollama.Option
 	if ollamaBaseURL != "" {
 		opts = append(opts, ollama.WithBaseURL(ollamaBaseURL))
 	}
-	model := ollama.Chat(modelName, opts...)
 	return &GoAIClient{
-		model:        model,
+		model:        ollama.Chat(modelName, opts...),
 		systemPrompt: systemPrompt,
-	}, nil
+	}
 }
 
 // GenerateCompletion sends a message to the LLM and returns the response
-func (c *GoAIClient) GenerateCompletion(ctx context.Context, message string, streamToStdout bool) (string, error) {
+func (c *GoAIClient) GenerateCompletion(ctx context.Context, message string) (string, error) {
 	opts := []goai.Option{
 		goai.WithPrompt(message),
 	}
@@ -82,17 +78,6 @@ func (c *GoAIClient) GenerateCompletion(ctx context.Context, message string, str
 	}
 	if c.maxTokens > 0 {
 		opts = append(opts, goai.WithMaxOutputTokens(c.maxTokens))
-	}
-
-	if streamToStdout {
-		stream, err := goai.StreamText(ctx, c.model, opts...)
-		if err != nil {
-			return "", fmt.Errorf("failed to stream text: %w", err)
-		}
-		for chunk := range stream.TextStream() {
-			fmt.Print(chunk)
-		}
-		return "", nil
 	}
 
 	result, err := goai.GenerateText(ctx, c.model, opts...)

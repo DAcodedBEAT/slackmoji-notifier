@@ -22,6 +22,24 @@ const (
 	defaultGoogleAIMaxTokens  = 1024
 )
 
+// providerDefaults describes every supported LLM provider. The map key
+// is the LLM_PROVIDER value and also the environment variable prefix, so
+// "anthropic" reads ANTHROPIC_API_KEY, ANTHROPIC_MODEL and so on.
+//
+// needsAPIKey is what separates a hosted provider from a local one:
+// Ollama runs on your own machine and has no key to supply.
+var providerDefaults = map[string]struct {
+	model       string
+	maxTokens   int
+	baseURL     string
+	needsAPIKey bool
+}{
+	"openai":    {model: defaultOpenAIModel, maxTokens: defaultOpenAIMaxTokens, needsAPIKey: true},
+	"anthropic": {model: defaultAnthropicModel, maxTokens: defaultAnthropicMaxTokens, needsAPIKey: true},
+	"googleai":  {model: defaultGoogleAIModel, maxTokens: defaultGoogleAIMaxTokens, needsAPIKey: true},
+	"ollama":    {model: defaultOllamaModel, baseURL: defaultOllamaBaseURL},
+}
+
 const defaultSystemPrompt = `
 Generate an edgy, short sentence in modern Gen-Z tone about the given emoji name,
 and attempt to use a modern and humorous pop culture reference. Do not use proper
@@ -47,13 +65,10 @@ type Config struct {
 		Channel  string
 		LogOnly  bool
 	}
-	OpenAI    APIProvider
-	Anthropic APIProvider
-	GoogleAI  APIProvider
-	Ollama    struct {
-		Model   string
-		BaseURL string
-	}
+	// Provider holds the settings for the selected LLMProvider only.
+	// Exactly one provider is ever configured per process, so there is
+	// no reason to carry three empty ones alongside it.
+	Provider     APIProvider
 	LLMProvider  string
 	SystemPrompt string
 	SQLitePath   string
@@ -79,32 +94,29 @@ func New() *Config {
 	c.LLMProvider = envString("LLM_PROVIDER", defaultLLMProvider)
 	c.SystemPrompt = strings.TrimSpace(envString("LLM_SYSTEM_PROMPT", defaultSystemPrompt))
 
-	switch c.LLMProvider {
-	case "openai":
-		c.OpenAI = loadAPIProvider("OPENAI", defaultOpenAIModel, defaultOpenAIMaxTokens)
-	case "anthropic":
-		c.Anthropic = loadAPIProvider("ANTHROPIC", defaultAnthropicModel, defaultAnthropicMaxTokens)
-	case "googleai":
-		c.GoogleAI = loadAPIProvider("GOOGLEAI", defaultGoogleAIModel, defaultGoogleAIMaxTokens)
-	case "ollama":
-		c.Ollama.Model = envString("OLLAMA_MODEL", defaultOllamaModel)
-		c.Ollama.BaseURL = envString("OLLAMA_BASE_URL", defaultOllamaBaseURL)
-		log.Info().Str("provider", "ollama").Str("model", c.Ollama.Model).Str("baseURL", c.Ollama.BaseURL).Msg("configured")
-	}
-	// Unknown providers fall through unchanged; Validate() surfaces them
+	// Unknown providers are left unconfigured; Validate() surfaces them
 	// as an error rather than silently rewriting to the default.
+	if def, ok := providerDefaults[c.LLMProvider]; ok {
+		c.Provider = loadAPIProvider(c.LLMProvider, def.model, def.maxTokens, def.baseURL)
+	}
 
 	return c
 }
 
-func loadAPIProvider(prefix, defaultModel string, defaultMax int) APIProvider {
+// loadAPIProvider reads one provider's settings. The provider name
+// doubles as the environment variable prefix: "openai" -> OPENAI_*.
+func loadAPIProvider(provider, defaultModel string, defaultMax int, defaultBaseURL string) APIProvider {
+	prefix := strings.ToUpper(provider)
 	p := APIProvider{
 		APIKey:    os.Getenv(prefix + "_API_KEY"),
 		Model:     envString(prefix+"_MODEL", defaultModel),
-		MaxTokens: envInt(prefix+"_MAX_TOKENS", defaultMax),
-		BaseURL:   os.Getenv(prefix + "_BASE_URL"),
+		BaseURL:   envString(prefix+"_BASE_URL", defaultBaseURL),
+		MaxTokens: defaultMax,
 	}
-	ev := log.Info().Str("provider", strings.ToLower(prefix)).Str("model", p.Model)
+	if defaultMax > 0 {
+		p.MaxTokens = envInt(prefix+"_MAX_TOKENS", defaultMax)
+	}
+	ev := log.Info().Str("provider", provider).Str("model", p.Model)
 	if p.BaseURL != "" {
 		ev = ev.Str("baseURL", p.BaseURL)
 	}
@@ -158,28 +170,19 @@ func (c *Config) Validate() error {
 		return errors.New("SLACK_CHANNEL is not set")
 	}
 
-	switch c.LLMProvider {
-	case "openai":
-		return requireAPIKey("OPENAI", c.OpenAI.APIKey)
-	case "anthropic":
-		return requireAPIKey("ANTHROPIC", c.Anthropic.APIKey)
-	case "googleai":
-		return requireAPIKey("GOOGLEAI", c.GoogleAI.APIKey)
-	case "ollama":
-		if c.Ollama.Model == "" {
-			return errors.New("OLLAMA_MODEL is not set")
-		}
-		if c.Ollama.BaseURL == "" {
-			return errors.New("OLLAMA_BASE_URL is not set")
-		}
-		return nil
+	def, ok := providerDefaults[c.LLMProvider]
+	if !ok {
+		return fmt.Errorf("unsupported LLM_PROVIDER: %s", c.LLMProvider)
 	}
-	return fmt.Errorf("unsupported LLM_PROVIDER: %s", c.LLMProvider)
-}
-
-func requireAPIKey(prefix, value string) error {
-	if value == "" {
+	prefix := strings.ToUpper(c.LLMProvider)
+	if def.needsAPIKey && c.Provider.APIKey == "" {
 		return fmt.Errorf("%s_API_KEY is not set", prefix)
+	}
+	if c.Provider.Model == "" {
+		return fmt.Errorf("%s_MODEL is not set", prefix)
+	}
+	if def.baseURL != "" && c.Provider.BaseURL == "" {
+		return fmt.Errorf("%s_BASE_URL is not set", prefix)
 	}
 	return nil
 }
