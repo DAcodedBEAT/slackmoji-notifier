@@ -14,6 +14,7 @@ Slackmoji Notifier is a Slack bot that monitors your workspace for new emoji add
 - AI-generated descriptions for each new emoji using an LLM provider
 - Customizable Slack channel for notifications
 - Easy deployment using Helm charts for Kubernetes
+- Block Kit message layouts with image alt text
 - Prometheus metrics and liveness/readiness endpoints
 
 ## Example

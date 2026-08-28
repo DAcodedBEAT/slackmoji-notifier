@@ -15,15 +15,19 @@ import (
 	"github.com/particledecay/slackmoji-notifier/pkg/metrics"
 )
 
-// Attachment is slack-go's attachment type. Aliased rather than
-// mirrored: this package already speaks slack-go, so a parallel struct
-// bought nothing but a conversion loop.
-type Attachment = slack.Attachment
+// Block is slack-go's Block Kit block interface, re-exported so callers
+// can build layouts without importing slack-go themselves.
+type Block = slack.Block
 
-// MessageContent represents the content of a Slack message
+// MessageContent is one outbound Slack message.
+//
+// Blocks carry the layout. Text is the notification and accessibility
+// fallback -- Slack shows it in push notifications and screen readers
+// render it instead of the blocks, so it must summarise them rather than
+// being left empty.
 type MessageContent struct {
-	Text        string
-	Attachments []Attachment
+	Text   string
+	Blocks []Block
 }
 
 // Retry policy for SendMessage.
@@ -54,14 +58,14 @@ func (c *Client) SendMessage(ctx context.Context, content MessageContent) error 
 }
 
 // buildMessageOptions translates our MessageContent into slack-go
-// options. Every attachment is forwarded: an earlier version passed only
-// Attachments[0] and silently dropped the rest.
+// options. MsgOptionText supplies the fallback that accompanies the
+// blocks; it is not rendered in the channel when blocks are present.
 func buildMessageOptions(content MessageContent) []slack.MsgOption {
 	opts := []slack.MsgOption{slack.MsgOptionText(content.Text, false)}
-	if len(content.Attachments) == 0 {
+	if len(content.Blocks) == 0 {
 		return opts
 	}
-	return append(opts, slack.MsgOptionAttachments(content.Attachments...))
+	return append(opts, slack.MsgOptionBlocks(content.Blocks...))
 }
 
 // retrySend runs fn with exponential backoff. It retries on rate-limit,

@@ -332,9 +332,11 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	}
 }
 
-// decodeAttachments pulls the attachments out of a chat.postMessage
-// request, whether slack-go sent them form-encoded or as a JSON body.
-func decodeAttachments(t *testing.T, r *http.Request) []slack.Attachment {
+// decodeBlocks pulls the blocks out of a chat.postMessage request as raw
+// JSON, whether slack-go sent them form-encoded or as a JSON body.
+// Decoded loosely rather than into slack.Block, whose unmarshalling is
+// interface-based -- the test only needs to see what went over the wire.
+func decodeBlocks(t *testing.T, r *http.Request) []map[string]any {
 	t.Helper()
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -342,56 +344,82 @@ func decodeAttachments(t *testing.T, r *http.Request) []slack.Attachment {
 	}
 
 	raw := ""
-	if values, err := url.ParseQuery(string(body)); err == nil && values.Get("attachments") != "" {
-		raw = values.Get("attachments")
+	if values, err := url.ParseQuery(string(body)); err == nil && values.Get("blocks") != "" {
+		raw = values.Get("blocks")
 	} else {
 		var payload struct {
-			Attachments []slack.Attachment `json:"attachments"`
+			Blocks []map[string]any `json:"blocks"`
 		}
 		if err := json.Unmarshal(body, &payload); err != nil {
 			t.Fatalf("body %q is neither form nor JSON: %v", body, err)
 		}
-		return payload.Attachments
+		return payload.Blocks
 	}
 
-	var got []slack.Attachment
+	var got []map[string]any
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
-		t.Fatalf("decode attachments %q: %v", raw, err)
+		t.Fatalf("decode blocks %q: %v", raw, err)
 	}
 	return got
 }
 
-// Regression: SendMessage used to pass only Attachments[0] to Slack and
-// silently discard the rest.
-func TestSendMessageKeepsEveryAttachment(t *testing.T) {
-	want := []Attachment{
-		{ImageURL: "https://x/1.png", Text: "one"},
-		{ImageURL: "https://x/2.png", Text: "two"},
-		{ImageURL: "https://x/3.png", Text: "three"},
+// Every block must reach Slack, in order. An earlier version of this
+// code forwarded only the first attachment and silently dropped the
+// rest; the block path must not repeat that.
+func TestSendMessageForwardsEveryBlockInOrder(t *testing.T) {
+	want := []Block{
+		slack.NewHeaderBlock(slack.NewTextBlockObject(slack.PlainTextType, "New emoji added", true, false)),
+		slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, ":tada: `:tada:`", false, false), nil, nil),
+		slack.NewImageBlock("https://x/1.png", "tada emoji", "", nil),
 	}
 
-	var got []slack.Attachment
+	var got []map[string]any
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		got = decodeAttachments(t, r)
+		got = decodeBlocks(t, r)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"1.0"}`))
 	})
 
-	if err := c.SendMessage(context.Background(), MessageContent{Text: "hello", Attachments: want}); err != nil {
+	if err := c.SendMessage(context.Background(), MessageContent{Text: "hello", Blocks: want}); err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}
 
 	if len(got) != len(want) {
-		t.Fatalf("Slack received %d attachments, want %d", len(got), len(want))
+		t.Fatalf("Slack received %d blocks, want %d: %+v", len(got), len(want), got)
 	}
-	for i := range want {
-		if got[i].ImageURL != want[i].ImageURL {
-			t.Errorf("attachment %d ImageURL = %q, want %q", i, got[i].ImageURL, want[i].ImageURL)
-		}
-		if got[i].Text != want[i].Text {
-			t.Errorf("attachment %d Text = %q, want %q", i, got[i].Text, want[i].Text)
+	for i, wantType := range []string{"header", "section", "image"} {
+		if got[i]["type"] != wantType {
+			t.Errorf("block %d type = %v, want %q", i, got[i]["type"], wantType)
 		}
 	}
+	if got[2]["image_url"] != "https://x/1.png" {
+		t.Errorf("image_url = %v, want %q", got[2]["image_url"], "https://x/1.png")
+	}
+	// Slack shows the fallback in notifications and to screen readers.
+	if got := decodeField(t, c, "hello"); !got {
+		t.Error("fallback text did not reach Slack alongside the blocks")
+	}
+}
+
+// decodeField re-sends a message and reports whether the given text
+// appeared in the request body, so the fallback is checked on the wire
+// rather than trusted from the struct.
+func decodeField(t *testing.T, _ *Client, want string) bool {
+	t.Helper()
+	var body string
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"channel":"C1","ts":"1.0"}`))
+	})
+	if err := c.SendMessage(context.Background(), MessageContent{
+		Text:   want,
+		Blocks: []Block{slack.NewDividerBlock()},
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	return strings.Contains(body, want)
 }
 
 func TestSendMessagePostsTextToConfiguredChannel(t *testing.T) {

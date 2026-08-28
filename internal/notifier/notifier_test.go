@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	slackgo "github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
 
@@ -41,6 +42,41 @@ func observations(t *testing.T, h prometheus.Histogram) func() uint64 {
 	}
 	before := count()
 	return func() uint64 { return count() - before }
+}
+
+// --- block helpers -------------------------------------------------------
+
+// blockText concatenates the rendered text of every header and section
+// block, so a test can assert on what the reader actually sees without
+// caring which block carries it.
+func blockText(blocks []slack.Block) string {
+	var b strings.Builder
+	for _, blk := range blocks {
+		switch t := blk.(type) {
+		case *slackgo.HeaderBlock:
+			if t.Text != nil {
+				b.WriteString(t.Text.Text)
+				b.WriteString("\n")
+			}
+		case *slackgo.SectionBlock:
+			if t.Text != nil {
+				b.WriteString(t.Text.Text)
+				b.WriteString("\n")
+			}
+		}
+	}
+	return b.String()
+}
+
+// imageURLs returns the URL of every image block, in order.
+func imageURLs(blocks []slack.Block) []string {
+	var urls []string
+	for _, blk := range blocks {
+		if img, ok := blk.(*slackgo.ImageBlock); ok {
+			urls = append(urls, img.ImageURL)
+		}
+	}
+	return urls
 }
 
 // --- fakes ---------------------------------------------------------------
@@ -232,24 +268,30 @@ func TestHandleNewEmojiNotifiesOnce(t *testing.T) {
 	if llmClient.callCount() != 1 {
 		t.Errorf("got %d LLM calls, want 1", llmClient.callCount())
 	}
-	if !strings.Contains(msgs[0].Text, "NEW EMOJI ADDED!") {
-		t.Errorf("message text = %q, want it to announce a new emoji", msgs[0].Text)
+	text := blockText(msgs[0].Blocks)
+	if !strings.Contains(text, "New emoji added") {
+		t.Errorf("blocks = %q, want them to announce a new emoji", text)
 	}
-	if !strings.Contains(msgs[0].Text, "yeet :sparkles: energy") {
-		t.Errorf("message text = %q, want it to carry the LLM sentence", msgs[0].Text)
+	if !strings.Contains(text, "yeet :sparkles: energy") {
+		t.Errorf("blocks = %q, want them to carry the LLM sentence", text)
 	}
-	if len(msgs[0].Attachments) != 1 {
-		t.Fatalf("got %d attachments, want 1", len(msgs[0].Attachments))
+	if !strings.Contains(text, "`:sparkles:`") {
+		t.Errorf("blocks = %q, want the shortcode so it can be copied", text)
 	}
-	if got, want := msgs[0].Attachments[0].ImageURL, "https://emoji.slack.com/x.png?size=512"; got != want {
-		t.Errorf("ImageURL = %q, want %q", got, want)
+	// The fallback is what push notifications and screen readers get, so
+	// it has to summarise the blocks rather than be empty.
+	if !strings.Contains(msgs[0].Text, "sparkles") || !strings.Contains(msgs[0].Text, "yeet :sparkles: energy") {
+		t.Errorf("fallback text = %q, want it to summarise the message", msgs[0].Text)
+	}
+	if got, want := imageURLs(msgs[0].Blocks), []string{"https://emoji.slack.com/x.png?size=512"}; len(got) != 1 || got[0] != want[0] {
+		t.Errorf("image URLs = %v, want %v", got, want)
 	}
 }
 
 // Regression: an alias add carries value "alias:target" rather than a
 // URL. Decorating it with ?size=512 produced a broken ImageURL and Slack
 // rendered an empty attachment.
-func TestHandleNewEmojiAliasSendsNoAttachment(t *testing.T) {
+func TestHandleNewEmojiAliasSendsNoImage(t *testing.T) {
 	llmClient := &fakeLLM{reply: "same energy new name"}
 	sender := &fakeSender{}
 	n := newTestNotifier(t, llmClient, sender, store.NewMemory(), false)
@@ -260,8 +302,12 @@ func TestHandleNewEmojiAliasSendsNoAttachment(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("got %d messages, want 1", len(msgs))
 	}
-	if len(msgs[0].Attachments) != 0 {
-		t.Errorf("got attachments %+v, want none for an alias emoji", msgs[0].Attachments)
+	if got := imageURLs(msgs[0].Blocks); len(got) != 0 {
+		t.Errorf("got image blocks %v, want none for an alias emoji", got)
+	}
+	// The message must still name the emoji; Slack renders it inline.
+	if !strings.Contains(blockText(msgs[0].Blocks), "shipit_fast") {
+		t.Errorf("blocks = %q, want the emoji named", blockText(msgs[0].Blocks))
 	}
 }
 
@@ -470,15 +516,19 @@ func TestHandleRenamedEmojiNotifiesAndForgetsOldName(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("got %d messages, want 1", len(msgs))
 	}
-	if !strings.Contains(msgs[0].Text, "EMOJI RENAMED!") {
-		t.Errorf("message text = %q, want a rename announcement", msgs[0].Text)
+	text := blockText(msgs[0].Blocks)
+	if !strings.Contains(text, "Emoji renamed") {
+		t.Errorf("blocks = %q, want a rename announcement", text)
 	}
-	if !strings.Contains(msgs[0].Text, "`:old:`") || !strings.Contains(msgs[0].Text, "`:new:`") {
-		t.Errorf("message text = %q, want both names in backticks", msgs[0].Text)
+	if !strings.Contains(text, "`:old:`") || !strings.Contains(text, "`:new:`") {
+		t.Errorf("blocks = %q, want both names in backticks", text)
 	}
-	// Rename events carry no image URL, so there is nothing to attach.
-	if len(msgs[0].Attachments) != 0 {
-		t.Errorf("got %d attachments, want 0 when value is empty", len(msgs[0].Attachments))
+	if !strings.Contains(msgs[0].Text, "old") || !strings.Contains(msgs[0].Text, "new") {
+		t.Errorf("fallback text = %q, want both names", msgs[0].Text)
+	}
+	// Rename events carry no image URL, so there is nothing to show.
+	if got := imageURLs(msgs[0].Blocks); len(got) != 0 {
+		t.Errorf("got image blocks %v, want none when value is empty", got)
 	}
 	// A rename does not consult the LLM.
 	if llmClient.callCount() != 0 {
@@ -585,7 +635,7 @@ func TestHandleRenamedEmojiAbortsWhenOldNameCannotBeRemoved(t *testing.T) {
 	}
 }
 
-func TestHandleRenamedEmojiAliasSendsNoAttachment(t *testing.T) {
+func TestHandleRenamedEmojiAliasSendsNoImage(t *testing.T) {
 	st := store.NewMemory()
 	sender := &fakeSender{}
 	n := newTestNotifier(t, &fakeLLM{}, sender, st, false)
@@ -596,8 +646,8 @@ func TestHandleRenamedEmojiAliasSendsNoAttachment(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("got %d messages, want 1", len(msgs))
 	}
-	if len(msgs[0].Attachments) != 0 {
-		t.Errorf("got attachments %+v, want none for an alias value", msgs[0].Attachments)
+	if got := imageURLs(msgs[0].Blocks); len(got) != 0 {
+		t.Errorf("got image blocks %v, want none for an alias value", got)
 	}
 }
 
@@ -826,21 +876,37 @@ func TestAppendSize(t *testing.T) {
 	}
 }
 
-func TestEmojiAttachment(t *testing.T) {
+func TestAppendImageBlock(t *testing.T) {
 	for _, tc := range []struct {
 		name, value string
-		wantCount   int
+		wantImages  int
 	}{
 		{"url", "https://x/y.png", 1},
 		{"empty", "", 0},
+		// Slack rejects an image block whose URL it cannot fetch, and
+		// "alias:other" is not a URL -- that would fail the whole
+		// message, not just the picture.
 		{"alias", "alias:other", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := emojiAttachment(tc.value, "n")
-			if len(got) != tc.wantCount {
-				t.Errorf("emojiAttachment(%q) = %+v, want %d attachments", tc.value, got, tc.wantCount)
+			got := appendImageBlock(nil, tc.value, "n")
+			if len(imageURLs(got)) != tc.wantImages {
+				t.Errorf("appendImageBlock(%q) produced %d image blocks, want %d", tc.value, len(imageURLs(got)), tc.wantImages)
 			}
 		})
+	}
+}
+
+// Alt text is what screen readers announce, so it must describe the
+// image rather than be empty or a placeholder.
+func TestImageBlockCarriesAltText(t *testing.T) {
+	blocks := appendImageBlock(nil, "https://x/y.png", "partyparrot")
+	img, ok := blocks[0].(*slackgo.ImageBlock)
+	if !ok {
+		t.Fatalf("got %T, want *slackgo.ImageBlock", blocks[0])
+	}
+	if !strings.Contains(img.AltText, "partyparrot") {
+		t.Errorf("alt text = %q, want it to name the emoji", img.AltText)
 	}
 }
 
@@ -882,8 +948,14 @@ func TestHandleNewEmojiSanitizesLLMOutput(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("got %d messages, want 1", len(msgs))
 	}
+	// Both surfaces matter, and the blocks matter more: they are what
+	// Slack renders in the channel, so a token left intact there is the
+	// one that actually pings everyone.
+	if got := blockText(msgs[0].Blocks); strings.Contains(got, "<!channel>") {
+		t.Errorf("block text = %q, want the broadcast token neutralized", got)
+	}
 	if strings.Contains(msgs[0].Text, "<!channel>") {
-		t.Errorf("message text = %q, want the broadcast token neutralized", msgs[0].Text)
+		t.Errorf("fallback text = %q, want the broadcast token neutralized", msgs[0].Text)
 	}
 }
 

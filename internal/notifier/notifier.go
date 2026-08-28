@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	slackgo "github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
 
@@ -429,14 +430,9 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 		return
 	}
 
-	// Emoji shortcodes are wrapped in backticks so Slack renders the
-	// literal name as monospaced text; showing the old/new names is
-	// the whole point of a rename notification. Rename events usually
-	// don't carry the image URL (it hasn't changed), in which case
-	// emojiAttachment returns nil and we send text only.
 	msg := slack.MessageContent{
-		Text:        fmt.Sprintf("*EMOJI RENAMED!*\n`:%s:` was renamed to `:%s:`", oldName, newName),
-		Attachments: emojiAttachment(value, newName),
+		Text:   fmt.Sprintf(":%s: was renamed to :%s:", oldName, newName),
+		Blocks: renameBlocks(oldName, newName, value),
 	}
 	if err := n.slackClient.SendMessage(ctx, msg); err != nil {
 		metrics.Notifications.WithLabelValues("failed").Inc()
@@ -514,8 +510,8 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 	metrics.LLMRequests.WithLabelValues("ok").Inc()
 
 	messageContent := slack.MessageContent{
-		Text:        fmt.Sprintf("*NEW EMOJI ADDED!*\n*Example Usage:*\n%s", sanitizeForSlack(sentence)),
-		Attachments: emojiAttachment(value, name),
+		Text:   fmt.Sprintf("New emoji added: :%s: %s", name, sanitizeForSlack(sentence)),
+		Blocks: newEmojiBlocks(name, value, sentence),
 	}
 
 	if err := n.slackClient.SendMessage(ctx, messageContent); err != nil {
@@ -528,22 +524,54 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 	log.Debug().Str("emoji", name).Msg("message sent")
 }
 
-// emojiAttachment builds the image attachment for an emoji_changed
-// value, or nil when there is nothing renderable.
+// newEmojiBlocks lays out a "new emoji" notification: a heading, the
+// emoji rendered next to its shortcode so people can copy it, the
+// LLM-generated line, and the image itself when there is one.
 //
-// Slack sets value to "alias:target" when the new emoji is an alias of
-// an existing one rather than an uploaded image. That is not a URL, so
-// decorating it with a size parameter produced a broken ImageURL and
-// Slack rendered an empty attachment. Skip the attachment in that case;
-// the message text still names the emoji, which Slack renders inline.
-func emojiAttachment(value, name string) []slack.Attachment {
-	if value == "" || strings.HasPrefix(value, "alias:") {
-		return nil
+// Built with Block Kit rather than attachments, which Slack has
+// deprecated and renders inconsistently.
+func newEmojiBlocks(name, value, sentence string) []slack.Block {
+	blocks := []slack.Block{
+		slackgo.NewHeaderBlock(plainText("New emoji added")),
+		slackgo.NewSectionBlock(mrkdwn(fmt.Sprintf(":%s: `:%s:`\n\n%s", name, name, sanitizeForSlack(sentence))), nil, nil),
 	}
-	return []slack.Attachment{{
-		ImageURL: appendSize(value),
-		Text:     name,
-	}}
+	return appendImageBlock(blocks, value, name)
+}
+
+// renameBlocks lays out a rename notification. Shortcodes are in
+// backticks so the literal names are readable; the new emoji is also
+// rendered inline. Rename events usually carry no image URL because the
+// image did not change, in which case no image block is added.
+func renameBlocks(oldName, newName, value string) []slack.Block {
+	blocks := []slack.Block{
+		slackgo.NewHeaderBlock(plainText("Emoji renamed")),
+		slackgo.NewSectionBlock(mrkdwn(fmt.Sprintf("`:%s:` is now :%s: `:%s:`", oldName, newName, newName)), nil, nil),
+	}
+	return appendImageBlock(blocks, value, newName)
+}
+
+// appendImageBlock adds the emoji image, or returns blocks unchanged when
+// there is nothing renderable.
+//
+// Slack sets value to "alias:target" when the emoji aliases an existing
+// one rather than being an uploaded image. That is not a URL, so
+// decorating it with a size parameter produced a broken image; Slack
+// rejects an image block whose URL it cannot fetch, which would fail the
+// whole message rather than just the picture. The text still names the
+// emoji, and Slack renders that inline.
+func appendImageBlock(blocks []slack.Block, value, name string) []slack.Block {
+	if value == "" || strings.HasPrefix(value, "alias:") {
+		return blocks
+	}
+	return append(blocks, slackgo.NewImageBlock(appendSize(value), name+" emoji", "", nil))
+}
+
+func plainText(s string) *slackgo.TextBlockObject {
+	return slackgo.NewTextBlockObject(slackgo.PlainTextType, s, true, false)
+}
+
+func mrkdwn(s string) *slackgo.TextBlockObject {
+	return slackgo.NewTextBlockObject(slackgo.MarkdownType, s, false, false)
 }
 
 func appendSize(url string) string {
