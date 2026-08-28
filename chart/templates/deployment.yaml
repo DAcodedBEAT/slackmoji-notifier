@@ -62,6 +62,10 @@ spec:
             - "--verbose"
           {{- end }}
           env:
+            {{- with .Values.logFormat }}
+            - name: LOG_FORMAT
+              value: {{ . | quote }}
+            {{- end }}
             - name: SLACK_CHANNEL
               value: {{ .Values.slack.channel | quote }}
             - name: SLACK_LOG_ONLY

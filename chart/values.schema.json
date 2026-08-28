@@ -352,6 +352,10 @@
           "description": "Add prometheus.io/{scrape,port,path} pod annotations so annotation-based scrapers discover the pod."
         }
       }
+    },
+    "logFormat": {
+      "type": "string",
+      "description": "Log output format. \"json\" emits structured logs; anything else uses the console writer."
     }
   },
   "allOf": [

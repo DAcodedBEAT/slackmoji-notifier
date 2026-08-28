@@ -132,6 +132,7 @@ Key configuration options:
     - `OLLAMA_BASE_URL`: The base URL for the Ollama API (e.g., `http://localhost:11434`).
     - `SQLITE_PATH`: Optional path to a sqlite database for persisting "known emoji" state. When unset, an in-memory store is used and state is lost on restart (the bot will re-fire notifications for every emoji it sees after a restart). The parent directory is created automatically.
     - `HEALTH_ADDR`: HTTP listen address for `/healthz`, `/readyz` and `/metrics`. Empty disables the server. The application default is empty (opt-in) but the shipped Docker image sets `HEALTH_ADDR=":8080"` so `docker run` / helm work out of the box. Override to another port or empty to disable.
+    - `LOG_FORMAT`: Set to `json` for structured, one-object-per-line logs that a log aggregator can parse. Any other value (including unset) uses the human-readable console format. The helm chart defaults this to `json`.
     - `METRICS_ENABLED`: Serve Prometheus metrics at `/metrics` (default: `true`). Only meaningful when `HEALTH_ADDR` is set, since the endpoint shares that listener.
 
 ### Health endpoints

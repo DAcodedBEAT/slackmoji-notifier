@@ -29,6 +29,10 @@ fullnameOverride: ""
 # turns on verbose mode
 verbose: false
 
+# Log output format: "json" for one structured object per line (what log
+# aggregators parse), anything else for the human-readable console format.
+logFormat: json
+
 slack:
   channel: "#slackmoji"
   # Tokens live under secret.slack.* below, not here: they are rendered
