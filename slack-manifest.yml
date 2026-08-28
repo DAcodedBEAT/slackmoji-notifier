@@ -15,6 +15,12 @@ features:
 
 settings:
   socket_mode_enabled: true
+  # Without this the app connects over socket mode but Slack sends it
+  # nothing: socket mode is the transport, the subscription is what makes
+  # Slack emit the event.
+  event_subscriptions:
+    bot_events:
+      - emoji_changed
 
 oauth_config:
   scopes:

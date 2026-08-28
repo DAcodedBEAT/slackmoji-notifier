@@ -14,6 +14,7 @@ Slackmoji Notifier is a Slack bot that monitors your workspace for new emoji add
 - AI-generated descriptions for each new emoji using an LLM provider
 - Customizable Slack channel for notifications
 - Easy deployment using Helm charts for Kubernetes
+- Prometheus metrics and liveness/readiness endpoints
 
 ## Example
 
@@ -34,13 +35,18 @@ Install the chart:
 
 ```sh
 helm install slackmoji-notifier ./chart \
-  --set slack.botToken="your-slack-bot-token" \
-  --set slack.appToken="your-slack-app-token" \
+  --set secret.slack.botToken="your-slack-bot-token" \
+  --set secret.slack.appToken="your-slack-app-token" \
   --set slack.channel="#your-notification-channel" \
-  --set openai.apiKey="your-openai-api-key" \
-  --set openai.model="your-preferred-gpt-model" \
+  --set secret.openai.apiKey="your-openai-api-key" \
+  --set llm.openai.model="your-preferred-gpt-model" \
   --set verbose=true
 ```
+
+Credentials go under `secret.*` (they are rendered into a Secret) while
+model settings go under `llm.*`. Helm accepts unknown top-level keys
+silently, so a misplaced `--set openai.apiKey=...` is discarded without
+warning and the pod starts without a key.
 
 ### Run it locally
 
@@ -51,12 +57,17 @@ git clone https://github.com/particledecay/slackmoji-notifier
 go mod download
 ```
 
-Build and run the application
+Build and run the application. `listen` is the subcommand that starts the
+bot; the bare binary just prints help.
 
 ```sh
 go build -o slackmoji-notifier .
-./slackmoji-notifier
+./slackmoji-notifier listen
 ```
+
+Set the environment variables from [Configuration](#configuration) first —
+at minimum `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_CHANNEL` and your
+provider's API key. Add `--verbose` for debug logging.
 
 ### Run it with Docker Compose
 
@@ -120,14 +131,65 @@ Key configuration options:
     - `OLLAMA_MODEL`: The Ollama model to use (e.g., `llama3.2:1b`).
     - `OLLAMA_BASE_URL`: The base URL for the Ollama API (e.g., `http://localhost:11434`).
     - `SQLITE_PATH`: Optional path to a sqlite database for persisting "known emoji" state. When unset, an in-memory store is used and state is lost on restart (the bot will re-fire notifications for every emoji it sees after a restart). The parent directory is created automatically.
-    - `HEALTH_ADDR`: HTTP listen address for `/healthz` and `/readyz`. Empty disables the server. The application default is empty (opt-in) but the shipped Docker image sets `HEALTH_ADDR=":8080"` so `docker run` / helm work out of the box. Override to another port or empty to disable.
+    - `HEALTH_ADDR`: HTTP listen address for `/healthz`, `/readyz` and `/metrics`. Empty disables the server. The application default is empty (opt-in) but the shipped Docker image sets `HEALTH_ADDR=":8080"` so `docker run` / helm work out of the box. Override to another port or empty to disable.
+    - `METRICS_ENABLED`: Serve Prometheus metrics at `/metrics` (default: `true`). Only meaningful when `HEALTH_ADDR` is set, since the endpoint shares that listener.
 
 ### Health endpoints
 
-When `HEALTH_ADDR` is set, the bot serves two endpoints:
+When `HEALTH_ADDR` is set, the bot serves:
 
 - `GET /healthz` — always returns 200 while the process is running. Use as a k8s **liveness** probe. Do NOT gate this on Slack reachability; that would restart the pod during Slack outages.
 - `GET /readyz` — returns 200 when the Slack socket-mode connection is up, 503 otherwise. Use as a k8s **readiness** (and optionally **startup**) probe so k8s only routes traffic to a pod that can actually process events.
+- `GET /metrics` — Prometheus text exposition, unless `METRICS_ENABLED=false`.
+
+### Metrics
+
+`/metrics` shares the health server's port rather than opening a second
+listener. The metric set contains no emoji names, tokens or message
+contents — every label is drawn from a closed set (event type, outcome,
+worker partition), so scraping it exposes nothing sensitive and cannot
+grow the series count without bound.
+
+| Metric | Type | What it tells you |
+| --- | --- | --- |
+| `slackmoji_socket_connected` | gauge | 1 while socket mode is up. Mirrors `/readyz`. |
+| `slackmoji_socket_disconnects_total` | counter | Connection flapping. |
+| `slackmoji_socket_events_received_total{type}` | counter | Inbound socket mode events. |
+| `slackmoji_socket_ack_failures_total` | counter | Failed envelope acks; each means Slack will redeliver. |
+| `slackmoji_event_queue_depth{partition}` | gauge | Events queued but not yet handled. |
+| `slackmoji_event_queue_full_total{partition}` | counter | Backpressure: the receive loop had to block, pausing acks. |
+| `slackmoji_events_dropped_total` | counter | Events acked then discarded at shutdown, i.e. lost notifications. |
+| `slackmoji_handler_panics_total` | counter | Recovered handler panics; each is a dropped event. |
+| `slackmoji_emoji_events_total{subtype}` | counter | `emoji_changed` events by `add`/`remove`/`rename`/`other`. |
+| `slackmoji_notifications_total{result}` | counter | `sent`, `failed`, `duplicate`, `log_only`. |
+| `slackmoji_rollbacks_total{reason}` | counter | Compensating store writes. **Non-zero means notifications are being missed.** |
+| `slackmoji_llm_requests_total{result}` | counter | LLM calls by `ok`/`error`. |
+| `slackmoji_llm_duration_seconds` | histogram | LLM latency, successes and failures alike. |
+| `slackmoji_slack_messages_total{result}` | counter | `chat.postMessage` outcomes. |
+| `slackmoji_store_errors_total{op}` | counter | Store failures by operation. |
+| `slackmoji_reconciles_total{result}` | counter | `ok`, `error`, `list_error`, `empty`, `throttled`. |
+| `slackmoji_reconcile_emojis` | gauge | Size of the last successful workspace listing. |
+| `slackmoji_reconcile_duration_seconds` | histogram | `emoji.list` plus the store write. |
+| `slackmoji_last_successful_reconcile_timestamp_seconds` | gauge | 0 if none has ever succeeded. Alert on staleness. |
+| `slackmoji_build_info{version,commit}` | gauge | Always 1; carries build metadata as labels. |
+
+The endpoint is served by `prometheus/client_golang` from its default
+registry, so the standard `go_*` and `process_*` collectors come with it —
+`go_goroutines` is the one to watch for a leak.
+
+Two are worth alerting on directly:
+
+- `rate(slackmoji_rollbacks_total[15m]) > 0` — an emoji was seen, marked
+  known, and then un-marked because the notification failed. The bot
+  looks healthy while silently missing announcements.
+- `time() - slackmoji_last_successful_reconcile_timestamp_seconds > 3600`
+  — reconciliation has been failing long enough that a restart would
+  re-announce the whole workspace.
+
+`slackmoji_event_queue_full_total` is the leading indicator for the one
+saturation case: each worker partition buffers 64 events, and a full
+partition makes the receive loop block, which pauses acks, which makes
+Slack redeliver. It also logs at WARN when it happens.
 
 ### Reconciliation
 
@@ -169,9 +231,33 @@ The health server is controlled by `health.enabled` (default `true`) and
 container port, and both probes. Setting `health.enabled=false` removes
 all three.
 
+Metrics are controlled by `metrics.enabled` (default `true`), which sets
+`METRICS_ENABLED`. Because `/metrics` is served on the health server's
+listener, the chart's schema rejects `metrics.enabled=true` together with
+`health.enabled=false` rather than rendering an endpoint nothing serves.
+`metrics.podAnnotations` (default `true`) adds the
+`prometheus.io/{scrape,port,path}` pod annotations that annotation-based
+scrapers use for discovery; turn it off if you use a ServiceMonitor or
+PodMonitor instead.
+
+Only the selected provider's settings are rendered into the deployment.
+Setting `llm.provider=anthropic` emits `ANTHROPIC_*` and leaves the other
+providers' variables out of the pod spec entirely, so `kubectl describe
+pod` shows the configuration actually in effect.
+
 For more configuration options, see the [values.yaml](./chart/values.yaml) file.
 
 ## Add a custom Slack bot to your workspace
+
+The quickest route is the app manifest: at
+[api.slack.com/apps](https://api.slack.com/apps) choose "Create New App" →
+"From a manifest", pick your workspace, and paste
+[`slack-manifest.yml`](./slack-manifest.yml). That sets the name, colour,
+socket mode, the `emoji_changed` subscription and all four bot scopes in
+one step. You still need to generate the two tokens (steps 7 and 9 below)
+and add the icon from [assets/logo.png](./assets/logo.png).
+
+To do it by hand instead:
 
 1. Create a new Slack app at [api.slack.com/apps](https://api.slack.com/apps) and click "Create New App"
 2. Choose "From scratch"
@@ -181,13 +267,13 @@ For more configuration options, see the [values.yaml](./chart/values.yaml) file.
 6. Click "Save Changes"
 7. Click "Socket Mode" in the left sidebar
     1. Click "Enable Socket Mode" and click "Generate" in the popup (this is your `SLACK_APP_TOKEN`)
-10. Click "Event Subscriptions" on the resulting page or the left sidebar
+8. Click "Event Subscriptions" on the resulting page or the left sidebar
     1. Click "On" to enable
     2. Click "Subscribe to bot events"
     3. Click "Add Bot User Event"
-    4. Select "emoji:changed"
+    4. Select "emoji_changed"
     5. Click "Save Changes" at the bottom
-11. Click "OAuth & Permissions" in the left sidebar
+9. Click "OAuth & Permissions" in the left sidebar
     1. Under "Bot Token Scopes" click "Add an OAuth Scope" and give it the following:
         - `channels:read`
         - `chat:write`
@@ -195,7 +281,7 @@ For more configuration options, see the [values.yaml](./chart/values.yaml) file.
         - `emoji:read`
     2. Under "OAuth Tokens" click "Install to <Workspace>" and click "Allow"
     3. Copy the "Bot User OAuth Token" (this is your `SLACK_BOT_TOKEN`)
-12. Run the application locally (or within a Kubernetes cluster) and set `SLACK_CHANNEL` to any public channel
+10. Run the application locally (or within a Kubernetes cluster) and set `SLACK_CHANNEL` to any public channel
 
 ## Why?
 

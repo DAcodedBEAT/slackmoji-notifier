@@ -1,1 +1,36 @@
 {{ .Release.Name }} has been deployed successfully into the {{ .Release.Namespace }} namespace.
+
+Emoji notifications will be posted to {{ .Values.slack.channel }}.
+{{- if .Values.slack.logOnly }}
+SLACK_LOG_ONLY is enabled: messages are logged but NOT sent to Slack.
+{{- end }}
+
+Follow the logs:
+  kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "slackmoji-notifier.name" . }} -f
+
+{{- if .Values.health.enabled }}
+
+{{ if .Values.metrics.enabled }}Health and metrics are{{ else }}Health checks are{{ end }} served on port {{ .Values.health.port }}:
+  kubectl port-forward -n {{ .Release.Namespace }} deploy/{{ include "slackmoji-notifier.fullname" . }} {{ .Values.health.port }}
+
+  /healthz  liveness
+  /readyz   readiness (200 once the Slack socket is connected)
+{{- if .Values.metrics.enabled }}
+  /metrics  Prometheus exposition
+{{- if .Values.metrics.podAnnotations }}
+
+The pod carries prometheus.io/scrape annotations, so annotation-based
+scrapers will pick it up automatically.
+{{- end }}
+{{- end }}
+{{- else }}
+
+The health server is disabled (health.enabled=false), so there are no
+liveness/readiness probes and no /metrics endpoint.
+{{- end }}
+{{- if not .Values.persistence.enabled }}
+
+persistence.enabled is false: "known emoji" state is kept in memory and
+lost on restart, so the bot re-notifies for emoji it sees again after a
+restart. Set persistence.enabled=true to keep state on a PVC.
+{{- end }}

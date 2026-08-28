@@ -73,12 +73,6 @@
           "description": "Slack channel to notify. Must begin with '#' or be a channel ID (starts with C, G, or D).",
           "pattern": "^(#.+|[CGD][A-Z0-9]{8,})$"
         },
-        "botToken": {
-          "type": "string"
-        },
-        "appToken": {
-          "type": "string"
-        },
         "logOnly": {
           "type": "boolean"
         }
@@ -341,6 +335,23 @@
           "maximum": 65535
         }
       }
+    },
+    "metrics": {
+      "type": "object",
+      "description": "Prometheus /metrics endpoint, served on the health server's port. Requires health.enabled.",
+      "additionalProperties": true,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "podAnnotations": {
+          "type": "boolean",
+          "description": "Add prometheus.io/{scrape,port,path} pod annotations so annotation-based scrapers discover the pod."
+        }
+      }
     }
   },
   "allOf": [
@@ -367,6 +378,37 @@
         "properties": {
           "replicaCount": {
             "const": 1
+          }
+        }
+      }
+    },
+    {
+      "description": "metrics.enabled requires health.enabled: /metrics is served on the health server's listener.",
+      "if": {
+        "properties": {
+          "metrics": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          }
+        },
+        "required": [
+          "metrics"
+        ]
+      },
+      "then": {
+        "properties": {
+          "health": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
           }
         }
       }

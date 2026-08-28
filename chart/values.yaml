@@ -31,11 +31,13 @@ verbose: false
 
 slack:
   channel: "#slackmoji"
-  botToken: ""
-  appToken: ""
+  # Tokens live under secret.slack.* below, not here: they are rendered
+  # into a Secret rather than into the pod spec as plain env values.
   # logOnly: true
 
 llm:
+  # Only the selected provider's block below is rendered into the
+  # deployment; the others are here as documentation of the options.
   provider: "openai" # openai, anthropic, googleai, or ollama
   systemPrompt: "" # optional: custom system prompt for all providers
   openai:
@@ -95,6 +97,16 @@ resources:
 health:
   enabled: true
   port: 8080
+
+# Prometheus metrics at /metrics, served on health.port. Requires
+# health.enabled, since it shares that listener. The metric set carries
+# no emoji names, tokens or message contents.
+metrics:
+  enabled: true
+  # Adds prometheus.io/{scrape,port,path} pod annotations, which
+  # annotation-based scrapers use for discovery. Turn off if you scrape
+  # via a ServiceMonitor or PodMonitor instead.
+  podAnnotations: true
 
 livenessProbe:
   httpGet:

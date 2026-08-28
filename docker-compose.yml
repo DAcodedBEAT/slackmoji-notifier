@@ -13,6 +13,12 @@ services:
     # SQLITE_PATH env to fall back to the in-memory store.
     environment:
       SQLITE_PATH: /data/slackmoji.db
+    # The image sets HEALTH_ADDR=":8080", so /healthz, /readyz and
+    # /metrics are served inside the container (which is all the
+    # HEALTHCHECK below needs). Publish the port to reach them from the
+    # host, e.g. curl localhost:8080/metrics.
+    # ports:
+    #   - "8080:8080"
     volumes:
       - slackmoji-data:/data
     restart: unless-stopped
