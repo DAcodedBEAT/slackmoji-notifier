@@ -11,11 +11,7 @@ var versionCmd = &cobra.Command{
 	Long:  `Print version information`,
 	Args:  cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		if verbose {
-			build.PrintLongVersion()
-			return
-		}
-		build.PrintVersion()
+		build.PrintVersion(verbose)
 	},
 }
 

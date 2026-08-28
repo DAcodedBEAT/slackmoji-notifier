@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
+	"strconv"
 	"sync"
 
 	"github.com/rs/zerolog/log"
 	"github.com/slack-go/slack/socketmode"
+
+	"github.com/particledecay/slackmoji-notifier/pkg/metrics"
 )
 
 // EventHandler is a function type for handling Slack events.
@@ -51,7 +54,10 @@ const (
 func (c *Client) ListenForEvents(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer c.connected.Store(false)
+	defer func() {
+		c.connected.Store(false)
+		metrics.SocketConnected.Set(0)
+	}()
 
 	runErrCh := make(chan error, 1)
 	go func() {
@@ -62,17 +68,16 @@ func (c *Client) ListenForEvents(ctx context.Context) error {
 	// routed to the same partition are handled strictly in arrival
 	// order. See partitionFor.
 	partitions := c.partitionCount()
+	metrics.SeedPartitions(partitions)
 	queues := make([]chan socketmode.Event, partitions)
 	var wg sync.WaitGroup
 	for i := range queues {
 		queues[i] = make(chan socketmode.Event, eventQueueDepth)
 		wg.Add(1)
-		go func(in <-chan socketmode.Event) {
+		go func(in <-chan socketmode.Event, partition string) {
 			defer wg.Done()
-			for evt := range in {
-				c.handle(ctx, evt)
-			}
-		}(queues[i])
+			c.runWorker(ctx, partition, in)
+		}(queues[i], strconv.Itoa(i))
 	}
 	// Registered last, so it runs first on return: drain the workers
 	// before the deferred cancel() above pulls the context out from
@@ -108,6 +113,17 @@ func (c *Client) ListenForEvents(ctx context.Context) error {
 	}
 }
 
+// runWorker drains one partition queue until it is closed. It owns the
+// dequeue half of the queue-depth gauge; receive owns the enqueue half.
+// Keeping both in this file is deliberate — split across goroutines they
+// would drift the moment one path gained an early return.
+func (c *Client) runWorker(ctx context.Context, partition string, in <-chan socketmode.Event) {
+	for evt := range in {
+		metrics.EventQueueDepth.WithLabelValues(partition).Dec()
+		c.handle(ctx, evt)
+	}
+}
+
 // partitionCount is how many independent worker queues to run. Without a
 // partition key there is no way to keep related events together, so we
 // fall back to a single serial worker rather than silently reordering
@@ -125,11 +141,38 @@ func (c *Client) partitionCount() int {
 func (c *Client) receive(ctx context.Context, evt socketmode.Event, queues []chan socketmode.Event) {
 	c.trackConnection(evt)
 	c.ack(evt)
+	metrics.SocketEventsReceived.WithLabelValues(string(evt.Type)).Inc()
 
-	queue := queues[c.partitionFor(evt, len(queues))]
+	partition := c.partitionFor(evt, len(queues))
+	queue := queues[partition]
+	label := strconv.Itoa(partition)
+
 	select {
 	case queue <- evt:
+		metrics.EventQueueDepth.WithLabelValues(label).Inc()
+		return
+	default:
+		// Queue full; fall through to the blocking path below.
+	}
+
+	// A full partition means this loop is about to block, which stops
+	// acking, which makes Slack redeliver everything in flight. Blocking
+	// is still the least-bad response — dropping the event would lose a
+	// notification, and diverting it to another partition would reorder
+	// events for one emoji — but it used to happen silently, so a
+	// backlog looked like nothing at all from the outside.
+	metrics.EventQueueFull.WithLabelValues(label).Inc()
+	log.Warn().
+		Str("event_type", string(evt.Type)).
+		Str("partition", label).
+		Int("capacity", cap(queue)).
+		Msg("event queue full; receive loop blocking, acks paused and Slack may redeliver")
+
+	select {
+	case queue <- evt:
+		metrics.EventQueueDepth.WithLabelValues(label).Inc()
 	case <-ctx.Done():
+		metrics.EventsDropped.Inc()
 		log.Warn().Str("event_type", string(evt.Type)).Msg("dropping event; shutting down")
 	}
 }
@@ -141,8 +184,9 @@ func (c *Client) receive(ctx context.Context, evt socketmode.Event, queues []cha
 // announce an emoji that no longer exists.
 //
 // Events with no key (lifecycle events, and anything the key function
-// doesn't recognise) carry no ordering requirement, so they are spread
-// by a rotating counter to keep them off a single hot queue.
+// doesn't recognise) all land on partition 0. There is a handful of them
+// per connection and handling one is trivial, so spreading them was
+// bookkeeping for no gain.
 func (c *Client) partitionFor(evt socketmode.Event, partitions int) int {
 	if partitions <= 1 {
 		return 0
@@ -153,7 +197,7 @@ func (c *Client) partitionFor(evt socketmode.Event, partitions int) int {
 	}
 	key := keyFn(evt)
 	if key == "" {
-		return int(c.rotate.Add(1)-1) % partitions
+		return 0
 	}
 	h := fnv.New32a()
 	// Hash32a.Write never returns an error.
@@ -179,6 +223,7 @@ func (c *Client) ack(evt socketmode.Event) {
 		return
 	}
 	if err := c.socketClient.Ack(*evt.Request); err != nil {
+		metrics.SocketAckFailures.Inc()
 		log.Warn().Err(err).
 			Str("event_type", string(evt.Type)).
 			Msg("failed to ack socket mode request; Slack will redeliver")
@@ -197,6 +242,7 @@ func (c *Client) handle(ctx context.Context, evt socketmode.Event) {
 	// preferable to a restart-loop that panics on every replay.
 	defer func() {
 		if r := recover(); r != nil {
+			metrics.HandlerPanics.Inc()
 			log.Error().
 				Interface("panic", r).
 				Str("event_type", string(evt.Type)).
@@ -213,6 +259,7 @@ func (c *Client) trackConnection(evt socketmode.Event) {
 	switch evt.Type {
 	case socketmode.EventTypeConnected, socketmode.EventTypeHello:
 		if c.connected.CompareAndSwap(false, true) {
+			metrics.SocketConnected.Set(1)
 			log.Info().Msg("slack socket mode connected")
 		}
 	case socketmode.EventTypeConnecting,
@@ -220,6 +267,8 @@ func (c *Client) trackConnection(evt socketmode.Event) {
 		socketmode.EventTypeConnectionError,
 		socketmode.EventTypeInvalidAuth:
 		if c.connected.CompareAndSwap(true, false) {
+			metrics.SocketConnected.Set(0)
+			metrics.SocketDisconnects.Inc()
 			log.Warn().Str("event", string(evt.Type)).Msg("slack socket mode disconnected")
 		}
 	}

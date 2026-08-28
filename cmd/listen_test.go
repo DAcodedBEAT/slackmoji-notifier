@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/particledecay/slackmoji-notifier/pkg/config"
+	"github.com/particledecay/slackmoji-notifier/pkg/llm"
 	"github.com/particledecay/slackmoji-notifier/pkg/store"
 )
 
@@ -101,5 +102,28 @@ func TestRunListenRejectsInvalidConfig(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid configuration") {
 		t.Errorf("error = %q, want it to report invalid configuration", err)
+	}
+}
+
+// Every field of the mapping at once: they are same-typed, so a
+// transposition compiles cleanly and shows up only at request time.
+func TestLLMConfigMapsEveryField(t *testing.T) {
+	cfg := &config.Config{LLMProvider: "openai", SystemPrompt: "be edgy"}
+	cfg.Provider = config.APIProvider{
+		APIKey:    "sk-test",
+		Model:     "gpt-test-model",
+		BaseURL:   "https://example.invalid/v1",
+		MaxTokens: 321,
+	}
+
+	want := llm.Config{
+		APIKey:       "sk-test",
+		Model:        "gpt-test-model",
+		BaseURL:      "https://example.invalid/v1",
+		SystemPrompt: "be edgy",
+		MaxTokens:    321,
+	}
+	if got := llmConfig(cfg); got != want {
+		t.Errorf("llmConfig() = %+v, want %+v", got, want)
 	}
 }

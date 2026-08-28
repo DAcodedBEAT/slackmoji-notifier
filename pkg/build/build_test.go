@@ -8,17 +8,17 @@ import (
 )
 
 func TestGetStringOrNotAvailable(t *testing.T) {
-	if got := getStringOrNotAvailable(""); got != "(n/a)" {
-		t.Errorf("getStringOrNotAvailable(\"\") = %q, want %q", got, "(n/a)")
+	if got := orDefault("", notAvailable); got != "(n/a)" {
+		t.Errorf("orDefault(\"\") = %q, want %q", got, "(n/a)")
 	}
-	if got := getStringOrNotAvailable("1.2.3"); got != "1.2.3" {
-		t.Errorf("getStringOrNotAvailable(\"1.2.3\") = %q, want %q", got, "1.2.3")
+	if got := orDefault("1.2.3", notAvailable); got != "1.2.3" {
+		t.Errorf("orDefault(\"1.2.3\") = %q, want %q", got, "1.2.3")
 	}
 }
 
 // Must render for both an ldflags-stamped build and a plain `go build`,
 // where Version and Date are empty.
-func TestPrintLongVersionRenders(t *testing.T) {
+func TestPrintVersionLongRenders(t *testing.T) {
 	origVersion, origDate := Version, Date
 	t.Cleanup(func() { Version, Date = origVersion, origDate })
 
@@ -31,33 +31,39 @@ func TestPrintLongVersionRenders(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			Version, Date = tc.version, tc.date
-			out := captureStdout(t, PrintLongVersion)
+			out := captureStdout(t, func() { PrintVersion(true) })
 			for _, want := range tc.want {
 				if !strings.Contains(out, want) {
-					t.Errorf("PrintLongVersion output %q, want it to contain %q", out, want)
+					t.Errorf("PrintVersion(true) output %q, want it to contain %q", out, want)
 				}
 			}
 			for _, label := range []string{"Version:", "SHA:", "Built On:"} {
 				if !strings.Contains(out, label) {
-					t.Errorf("PrintLongVersion output %q, want it to contain %q", out, label)
+					t.Errorf("PrintVersion(true) output %q, want it to contain %q", out, label)
 				}
 			}
 		})
 	}
 }
 
-func TestPrintVersion(t *testing.T) {
+func TestPrintVersionShort(t *testing.T) {
 	origVersion := Version
 	t.Cleanup(func() { Version = origVersion })
 
+	short := func() { PrintVersion(false) }
+
 	Version = "9.9.9"
-	if out := captureStdout(t, PrintVersion); !strings.Contains(out, "9.9.9") {
-		t.Errorf("PrintVersion output %q, want it to contain the version", out)
+	if out := captureStdout(t, short); !strings.Contains(out, "9.9.9") {
+		t.Errorf("PrintVersion(false) output %q, want it to contain the version", out)
+	}
+	// Short mode is the version alone: no labels from the long block.
+	if out := captureStdout(t, short); strings.Contains(out, "Version:") {
+		t.Errorf("PrintVersion(false) output %q, want no long-form labels", out)
 	}
 
 	Version = ""
-	if out := captureStdout(t, PrintVersion); !strings.Contains(out, "(n/a)") {
-		t.Errorf("PrintVersion output %q, want %q for an unstamped build", out, "(n/a)")
+	if out := captureStdout(t, short); !strings.Contains(out, "(n/a)") {
+		t.Errorf("PrintVersion(false) output %q, want %q for an unstamped build", out, "(n/a)")
 	}
 }
 
@@ -86,4 +92,42 @@ func captureStdout(t *testing.T, fn func()) string {
 // an empty string rather than panicking.
 func TestGetCommitSHADoesNotPanic(t *testing.T) {
 	_ = getCommitSHA()
+}
+
+// Metric labels must never be empty: an empty label value is
+// indistinguishable from a missing series, so an unstamped build has to
+// read as "unknown" rather than "".
+func TestVersionOrUnknown(t *testing.T) {
+	original := Version
+	t.Cleanup(func() { Version = original })
+
+	Version = ""
+	if got := VersionOrUnknown(); got != "unknown" {
+		t.Errorf("VersionOrUnknown() with no version = %q, want %q", got, "unknown")
+	}
+
+	Version = "1.2.3"
+	if got := VersionOrUnknown(); got != "1.2.3" {
+		t.Errorf("VersionOrUnknown() = %q, want %q", got, "1.2.3")
+	}
+}
+
+// The commit comes from the VCS build stamp, which is absent under
+// `go test`. Either way it must be a non-empty label value.
+func TestCommitOrUnknownIsNeverEmpty(t *testing.T) {
+	if got := CommitOrUnknown(); got == "" {
+		t.Error("CommitOrUnknown() = \"\", want a non-empty label value")
+	}
+}
+
+func TestOrDefault(t *testing.T) {
+	if got := orDefault("", unknown); got != "unknown" {
+		t.Errorf("orDefault(\"\", unknown) = %q, want %q", got, "unknown")
+	}
+	if got := orDefault("", notAvailable); got != "(n/a)" {
+		t.Errorf("orDefault(\"\", notAvailable) = %q, want %q", got, "(n/a)")
+	}
+	if got := orDefault("v1", unknown); got != "v1" {
+		t.Errorf("orDefault(\"v1\", unknown) = %q, want %q", got, "v1")
+	}
 }

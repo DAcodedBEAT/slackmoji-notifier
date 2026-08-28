@@ -13,7 +13,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 	t.Helper()
 	known := []string{
 		"SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_CHANNEL", "SLACK_LOG_ONLY",
-		"SQLITE_PATH", "HEALTH_ADDR", "LLM_PROVIDER", "LLM_SYSTEM_PROMPT",
+		"SQLITE_PATH", "HEALTH_ADDR", "METRICS_ENABLED", "LLM_PROVIDER", "LLM_SYSTEM_PROMPT",
 		"OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_MAX_TOKENS", "OPENAI_BASE_URL",
 		"ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_MAX_TOKENS", "ANTHROPIC_BASE_URL",
 		"GOOGLEAI_API_KEY", "GOOGLEAI_MODEL", "GOOGLEAI_MAX_TOKENS", "GOOGLEAI_BASE_URL",
@@ -257,5 +257,35 @@ func TestValidate(t *testing.T) {
 				t.Errorf("Validate error = %q, want it to mention %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// Metrics default on: an operator who never sets the variable should
+// still get an observable process.
+func TestMetricsEnabledDefaultsTrue(t *testing.T) {
+	setEnv(t, validSlack(map[string]string{"OPENAI_API_KEY": "sk-test"}))
+	if c := New(); !c.MetricsEnabled {
+		t.Error("MetricsEnabled = false with METRICS_ENABLED unset, want true")
+	}
+}
+
+func TestMetricsEnabledCanBeDisabled(t *testing.T) {
+	setEnv(t, validSlack(map[string]string{
+		"OPENAI_API_KEY":  "sk-test",
+		"METRICS_ENABLED": "false",
+	}))
+	if c := New(); c.MetricsEnabled {
+		t.Error("MetricsEnabled = true with METRICS_ENABLED=false")
+	}
+}
+
+// A typo must not silently turn metrics off.
+func TestMetricsEnabledFallsBackOnUnparseableValue(t *testing.T) {
+	setEnv(t, validSlack(map[string]string{
+		"OPENAI_API_KEY":  "sk-test",
+		"METRICS_ENABLED": "yes-please",
+	}))
+	if c := New(); !c.MetricsEnabled {
+		t.Error("MetricsEnabled = false for an unparseable value, want the true default")
 	}
 }

@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/zendev-sh/goai"
-	"github.com/zendev-sh/goai/provider"
+	goaiprovider "github.com/zendev-sh/goai/provider"
 	"github.com/zendev-sh/goai/provider/anthropic"
 	"github.com/zendev-sh/goai/provider/google"
 	"github.com/zendev-sh/goai/provider/ollama"
@@ -17,55 +17,67 @@ type LLMClient interface {
 	GenerateCompletion(ctx context.Context, message string) (string, error)
 }
 
+// Config is the settings for one provider. Grouped into a struct rather
+// than passed positionally because APIKey, Model and BaseURL are all
+// strings and transposing two of them would compile cleanly.
+type Config struct {
+	// APIKey authenticates to a hosted provider. Unused by ollama, which
+	// runs locally and has no key.
+	APIKey string
+	Model  string
+	// BaseURL overrides the provider endpoint. Honored by openai (to
+	// target any OpenAI-compatible provider: Groq, DeepSeek, OpenRouter,
+	// Together, vLLM, LM Studio) and by ollama. Ignored by anthropic and
+	// google, whose SDKs accept no override.
+	BaseURL      string
+	SystemPrompt string
+	// MaxTokens caps the response length. Zero leaves the provider
+	// default in place.
+	MaxTokens int
+}
+
 type GoAIClient struct {
-	model        provider.LanguageModel
+	model        goaiprovider.LanguageModel
 	systemPrompt string
 	maxTokens    int
 }
 
-// NewOpenAIClient creates a new OpenAI LLM client. baseURL is optional;
-// pass a non-empty value to target any OpenAI-compatible endpoint
-// (e.g. Groq, DeepSeek, OpenRouter, Together, vLLM, LM Studio).
-func NewOpenAIClient(apiKey, modelName, baseURL, systemPrompt string, maxTokens int) *GoAIClient {
-	opts := []openai.Option{openai.WithAPIKey(apiKey)}
-	if baseURL != "" {
-		opts = append(opts, openai.WithBaseURL(baseURL))
+// New builds a client for the named provider ("openai", "anthropic",
+// "googleai" or "ollama"), returning an error for anything else. Callers
+// used to pick from four near-identical constructors behind their own
+// switch; the provider name is data, so the switch belongs here.
+func New(name string, cfg Config) (*GoAIClient, error) {
+	model, err := languageModel(name, cfg)
+	if err != nil {
+		return nil, err
 	}
 	return &GoAIClient{
-		model:        openai.Chat(modelName, opts...),
-		systemPrompt: systemPrompt,
-		maxTokens:    maxTokens,
-	}
+		model:        model,
+		systemPrompt: cfg.SystemPrompt,
+		maxTokens:    cfg.MaxTokens,
+	}, nil
 }
 
-// NewAnthropicClient creates a new Anthropic LLM client
-func NewAnthropicClient(apiKey, modelName, systemPrompt string, maxTokens int) *GoAIClient {
-	return &GoAIClient{
-		model:        anthropic.Chat(modelName, anthropic.WithAPIKey(apiKey)),
-		systemPrompt: systemPrompt,
-		maxTokens:    maxTokens,
+func languageModel(name string, cfg Config) (goaiprovider.LanguageModel, error) {
+	switch name {
+	case "openai":
+		opts := []openai.Option{openai.WithAPIKey(cfg.APIKey)}
+		if cfg.BaseURL != "" {
+			opts = append(opts, openai.WithBaseURL(cfg.BaseURL))
+		}
+		return openai.Chat(cfg.Model, opts...), nil
+	case "anthropic":
+		return anthropic.Chat(cfg.Model, anthropic.WithAPIKey(cfg.APIKey)), nil
+	case "googleai":
+		return google.Chat(cfg.Model, google.WithAPIKey(cfg.APIKey)), nil
+	case "ollama":
+		var opts []ollama.Option
+		if cfg.BaseURL != "" {
+			opts = append(opts, ollama.WithBaseURL(cfg.BaseURL))
+		}
+		return ollama.Chat(cfg.Model, opts...), nil
 	}
-}
-
-// NewGoogleAIClient creates a new Google AI LLM client
-func NewGoogleAIClient(apiKey, modelName, systemPrompt string, maxTokens int) *GoAIClient {
-	return &GoAIClient{
-		model:        google.Chat(modelName, google.WithAPIKey(apiKey)),
-		systemPrompt: systemPrompt,
-		maxTokens:    maxTokens,
-	}
-}
-
-// NewOllamaClient creates a new Ollama LLM client
-func NewOllamaClient(modelName, ollamaBaseURL, systemPrompt string) *GoAIClient {
-	var opts []ollama.Option
-	if ollamaBaseURL != "" {
-		opts = append(opts, ollama.WithBaseURL(ollamaBaseURL))
-	}
-	return &GoAIClient{
-		model:        ollama.Chat(modelName, opts...),
-		systemPrompt: systemPrompt,
-	}
+	return nil, fmt.Errorf("unsupported LLM provider: %s", name)
 }
 
 // GenerateCompletion sends a message to the LLM and returns the response

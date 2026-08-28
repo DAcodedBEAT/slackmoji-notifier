@@ -75,6 +75,10 @@ type Config struct {
 	// HealthAddr is the listen address for the /healthz and /readyz HTTP
 	// endpoints (e.g. ":8080"). Empty disables the health server.
 	HealthAddr string
+	// MetricsEnabled controls whether /metrics is served on HealthAddr.
+	// Only meaningful when HealthAddr is set, since the metrics endpoint
+	// shares that listener.
+	MetricsEnabled bool
 }
 
 func New() *Config {
@@ -90,6 +94,7 @@ func New() *Config {
 
 	c.SQLitePath = os.Getenv("SQLITE_PATH")
 	c.HealthAddr = os.Getenv("HEALTH_ADDR")
+	c.MetricsEnabled = envBool("METRICS_ENABLED", true)
 
 	c.LLMProvider = envString("LLM_PROVIDER", defaultLLMProvider)
 	c.SystemPrompt = strings.TrimSpace(envString("LLM_SYSTEM_PROMPT", defaultSystemPrompt))
@@ -180,9 +185,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Provider.Model == "" {
 		return fmt.Errorf("%s_MODEL is not set", prefix)
-	}
-	if def.baseURL != "" && c.Provider.BaseURL == "" {
-		return fmt.Errorf("%s_BASE_URL is not set", prefix)
 	}
 	return nil
 }

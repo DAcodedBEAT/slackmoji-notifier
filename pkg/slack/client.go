@@ -23,8 +23,6 @@ type Client struct {
 	workers int
 	// partitionKeyFn routes events to worker queues; see partitionFor.
 	partitionKeyFn atomic.Pointer[PartitionKeyFunc]
-	// rotate spreads keyless events across partitions.
-	rotate atomic.Uint32
 	// connected reflects the last observed socket mode connection state.
 	// Updated from the event loop; read from health probes.
 	connected atomic.Bool
@@ -78,28 +76,6 @@ func WithAPIToken(botToken, appToken string) ClientOption {
 func WithChannel(channel string) ClientOption {
 	return func(c *Client) {
 		c.channel = channel
-	}
-}
-
-func WithEventHandler(handler EventHandler) ClientOption {
-	return func(c *Client) {
-		c.SetEventHandler(handler)
-	}
-}
-
-// WithWorkers sets how many events are handled concurrently. Zero means
-// defaultWorkers. Concurrency also requires a partition key — see
-// SetPartitionKey.
-func WithWorkers(n int) ClientOption {
-	return func(c *Client) {
-		c.workers = n
-	}
-}
-
-// WithPartitionKey sets the event partition key at construction time.
-func WithPartitionKey(fn PartitionKeyFunc) ClientOption {
-	return func(c *Client) {
-		c.SetPartitionKey(fn)
 	}
 }
 

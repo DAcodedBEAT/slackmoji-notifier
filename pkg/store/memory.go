@@ -14,12 +14,10 @@ type MemoryStore struct {
 	// known maps an emoji name to when it was last marked seen. The
 	// timestamp exists so Reconcile can honour its listedAt guard.
 	known map[string]time.Time
-	// now is the clock, swappable in tests.
-	now func() time.Time
 }
 
 func NewMemory() *MemoryStore {
-	return &MemoryStore{known: make(map[string]time.Time), now: time.Now}
+	return &MemoryStore{known: make(map[string]time.Time)}
 }
 
 func (m *MemoryStore) MarkSeen(_ context.Context, name string) (bool, error) {
@@ -28,7 +26,7 @@ func (m *MemoryStore) MarkSeen(_ context.Context, name string) (bool, error) {
 	if _, ok := m.known[name]; ok {
 		return false, nil
 	}
-	m.known[name] = m.now()
+	m.known[name] = time.Now()
 	return true, nil
 }
 
@@ -43,7 +41,7 @@ func (m *MemoryStore) Reconcile(_ context.Context, names []string, listedAt time
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	now := m.now()
+	now := time.Now()
 	next := make(map[string]time.Time, len(names))
 	for _, name := range names {
 		if seen, ok := m.known[name]; ok {

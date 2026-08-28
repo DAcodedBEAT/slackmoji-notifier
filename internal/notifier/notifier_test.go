@@ -9,12 +9,39 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
 
+	"github.com/particledecay/slackmoji-notifier/pkg/metrics"
 	"github.com/particledecay/slackmoji-notifier/pkg/slack"
 	"github.com/particledecay/slackmoji-notifier/pkg/store"
 )
+
+// delta snapshots a counter or gauge and reports how far it has moved
+// since. The metrics are package-level and client_golang has no reset,
+// so every assertion here is a delta rather than an absolute value.
+func delta(c prometheus.Collector) func() float64 {
+	before := testutil.ToFloat64(c)
+	return func() float64 { return testutil.ToFloat64(c) - before }
+}
+
+// observations reports how far a histogram's observation count has moved,
+// which testutil has no helper for.
+func observations(t *testing.T, h prometheus.Histogram) func() uint64 {
+	t.Helper()
+	count := func() uint64 {
+		var m dto.Metric
+		if err := h.Write(&m); err != nil {
+			t.Fatalf("read histogram: %v", err)
+		}
+		return m.GetHistogram().GetSampleCount()
+	}
+	before := count()
+	return func() uint64 { return count() - before }
+}
 
 // --- fakes ---------------------------------------------------------------
 
@@ -1034,5 +1061,290 @@ func TestSyncDoesNotPruneEmojiAnnouncedDuringListing(t *testing.T) {
 	n.HandleEvent(context.Background(), addEvent(t, "fresh", "https://x/f.png"))
 	if msgs := sender.messages(); len(msgs) != 1 {
 		t.Errorf("got %d messages, want 1; the reconcile pruned an emoji announced during the listing", len(msgs))
+	}
+}
+
+// --- instrumentation -----------------------------------------------------
+
+// Notification outcomes drive the only alert that matters operationally
+// ("are we still announcing emoji?"), so each branch has to land on the
+// right label rather than merely on some label.
+func TestNotificationOutcomesAreLabelledCorrectly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		llmClient  *fakeLLM
+		sender     *fakeSender
+		logOnly    bool
+		twice      bool
+		wantResult string
+	}{
+		{
+			name:       "successful send",
+			llmClient:  &fakeLLM{reply: "vibes"},
+			sender:     &fakeSender{},
+			wantResult: "sent",
+		},
+		{
+			name:       "already known",
+			llmClient:  &fakeLLM{reply: "vibes"},
+			sender:     &fakeSender{},
+			twice:      true,
+			wantResult: "duplicate",
+		},
+		{
+			name:       "log only",
+			llmClient:  &fakeLLM{reply: "vibes"},
+			sender:     &fakeSender{},
+			logOnly:    true,
+			wantResult: "log_only",
+		},
+		{
+			name:       "slack rejects the message",
+			llmClient:  &fakeLLM{reply: "vibes"},
+			sender:     &fakeSender{sendErr: errors.New("channel_not_found")},
+			wantResult: "failed",
+		},
+		{
+			name:       "llm fails",
+			llmClient:  &fakeLLM{err: errors.New("provider down")},
+			sender:     &fakeSender{},
+			wantResult: "failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome := delta(metrics.Notifications.WithLabelValues(tc.wantResult))
+			n := newTestNotifier(t, tc.llmClient, tc.sender, store.NewMemory(), tc.logOnly)
+
+			n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://x/y.png"))
+			if tc.twice {
+				n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://x/y.png"))
+			}
+
+			if got := outcome(); got == 0 {
+				t.Errorf("notifications_total{result=%q} = 0, want at least 1", tc.wantResult)
+			}
+		})
+	}
+}
+
+// A rollback means an emoji was marked seen and then un-marked because
+// the notification failed, i.e. a missed announcement. The reason label
+// is what distinguishes "the LLM is down" from "Slack is down".
+func TestRollbacksAreLabelledByCause(t *testing.T) {
+	t.Run("llm", func(t *testing.T) {
+		viaLLM := delta(metrics.Rollbacks.WithLabelValues("llm"))
+		viaSlack := delta(metrics.Rollbacks.WithLabelValues("slack"))
+		n := newTestNotifier(t, &fakeLLM{err: errors.New("boom")}, &fakeSender{}, store.NewMemory(), false)
+		n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://x/y.png"))
+
+		if got := viaLLM(); got != 1 {
+			t.Errorf("rollbacks_total{reason=\"llm\"} = %v, want 1", got)
+		}
+		if got := viaSlack(); got != 0 {
+			t.Errorf("rollbacks_total{reason=\"slack\"} = %v, want 0", got)
+		}
+	})
+
+	t.Run("slack", func(t *testing.T) {
+		viaSlack := delta(metrics.Rollbacks.WithLabelValues("slack"))
+		n := newTestNotifier(t, &fakeLLM{reply: "vibes"}, &fakeSender{sendErr: errors.New("boom")}, store.NewMemory(), false)
+		n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://x/y.png"))
+
+		if got := viaSlack(); got != 1 {
+			t.Errorf("rollbacks_total{reason=\"slack\"} = %v, want 1", got)
+		}
+	})
+
+	// The rename path compensates twice for one failure (it un-marks the
+	// new name and restores the old one). That must still be one
+	// rollback, or the rate reads as double the real miss count.
+	t.Run("rename counts once per failure", func(t *testing.T) {
+		viaSlack := delta(metrics.Rollbacks.WithLabelValues("slack"))
+		n := newTestNotifier(t, &fakeLLM{reply: "vibes"}, &fakeSender{sendErr: errors.New("boom")}, store.NewMemory(), false)
+		n.HandleEvent(context.Background(), renameEvent(t, "old", "new", "https://x/y.png"))
+
+		if got := viaSlack(); got != 1 {
+			t.Errorf("rollbacks_total{reason=\"slack\"} = %v, want 1", got)
+		}
+	})
+}
+
+func TestLLMRequestsAndLatencyAreRecorded(t *testing.T) {
+	ok := delta(metrics.LLMRequests.WithLabelValues("ok"))
+	timed := observations(t, metrics.LLMDuration)
+
+	n := newTestNotifier(t, &fakeLLM{reply: "vibes"}, &fakeSender{}, store.NewMemory(), false)
+	n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://x/y.png"))
+
+	if got := ok(); got != 1 {
+		t.Errorf("llm_requests_total{result=\"ok\"} = %v, want 1", got)
+	}
+	if got := timed(); got != 1 {
+		t.Errorf("llm_duration_seconds_count = %d, want 1", got)
+	}
+}
+
+// A failing provider is exactly when the latency distribution matters,
+// so failures must be observed too, not just successes.
+func TestLLMLatencyIsObservedOnFailure(t *testing.T) {
+	failed := delta(metrics.LLMRequests.WithLabelValues("error"))
+	timed := observations(t, metrics.LLMDuration)
+
+	n := newTestNotifier(t, &fakeLLM{err: errors.New("timeout")}, &fakeSender{}, store.NewMemory(), false)
+	n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://x/y.png"))
+
+	if got := failed(); got != 1 {
+		t.Errorf("llm_requests_total{result=\"error\"} = %v, want 1", got)
+	}
+	if got := timed(); got != 1 {
+		t.Errorf("llm_duration_seconds_count = %d, want 1: failures must be timed too", got)
+	}
+}
+
+func TestEmojiEventsCountedBySubtype(t *testing.T) {
+	counts := map[string]func() float64{}
+	for _, subtype := range []string{"add", "rename", "remove"} {
+		counts[subtype] = delta(metrics.EmojiEvents.WithLabelValues(subtype))
+	}
+
+	n := newTestNotifier(t, &fakeLLM{reply: "vibes"}, &fakeSender{}, store.NewMemory(), false)
+	n.HandleEvent(context.Background(), addEvent(t, "one", "https://x/y.png"))
+	n.HandleEvent(context.Background(), renameEvent(t, "two", "three", ""))
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "remove", Names: []string{"four"},
+	}, time.Now(), 0))
+
+	for subtype, want := range map[string]float64{"add": 1, "rename": 1, "remove": 1} {
+		if got := counts[subtype](); got != want {
+			t.Errorf("emoji_events_total{subtype=%q} = %v, want %v", subtype, got, want)
+		}
+	}
+}
+
+// A subtype Slack has not shipped yet must not create a new series.
+func TestUnknownSubtypeIsCountedAsOther(t *testing.T) {
+	other := delta(metrics.EmojiEvents.WithLabelValues("other"))
+
+	n := newTestNotifier(t, &fakeLLM{reply: "vibes"}, &fakeSender{}, store.NewMemory(), false)
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "teleport", Name: "whatever",
+	}, time.Now(), 0))
+
+	if got := other(); got != 1 {
+		t.Errorf("emoji_events_total{subtype=\"other\"} = %v, want 1", got)
+	}
+	// The label set is closed: add, remove, rename, other and nothing else.
+	if got := testutil.CollectAndCount(metrics.EmojiEvents); got != 4 {
+		t.Errorf("emoji_events_total has %d series, want 4: an unrecognised subtype leaked into the label set", got)
+	}
+}
+
+func TestRetriedEventsAreCountedSeparately(t *testing.T) {
+	added := delta(metrics.EmojiEvents.WithLabelValues("add"))
+
+	n := newTestNotifier(t, &fakeLLM{reply: "vibes"}, &fakeSender{}, store.NewMemory(), false)
+	n.HandleEvent(context.Background(), emojiEvent(t, &slackevents.EmojiChangedEvent{
+		Type: "emoji_changed", Subtype: "add", Name: "sparkles", Value: "https://x/y.png",
+	}, time.Now(), 2))
+
+	// A redelivery is not a handled event.
+	if got := added(); got != 0 {
+		t.Errorf("emoji_events_total{subtype=\"add\"} = %v, want 0 for a retry", got)
+	}
+}
+
+func TestStoreErrorsAreLabelledByOperation(t *testing.T) {
+	markSeen := delta(metrics.StoreErrors.WithLabelValues("mark_seen"))
+
+	st := &stubStore{EmojiStore: store.NewMemory(), markSeenErr: errors.New("disk on fire")}
+	n := newTestNotifier(t, &fakeLLM{reply: "vibes"}, &fakeSender{}, st, false)
+	n.HandleEvent(context.Background(), addEvent(t, "sparkles", "https://x/y.png"))
+
+	if got := markSeen(); got != 1 {
+		t.Errorf("store_errors_total{op=\"mark_seen\"} = %v, want 1", got)
+	}
+}
+
+func TestReconcileOutcomesAreLabelled(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sender     *fakeSender
+		wantResult string
+	}{
+		{
+			name:       "success",
+			sender:     &fakeSender{emojis: map[string]string{"a": "https://x/a.png"}},
+			wantResult: "ok",
+		},
+		{
+			name:       "emoji.list fails",
+			sender:     &fakeSender{listErr: errors.New("rate limited")},
+			wantResult: "list_error",
+		},
+		{
+			// An empty listing means "no information", not "the workspace
+			// is empty", so it is its own outcome rather than a success.
+			name:       "empty listing",
+			sender:     &fakeSender{emojis: map[string]string{}},
+			wantResult: "empty",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome := delta(metrics.Reconciles.WithLabelValues(tc.wantResult))
+			n := newTestNotifier(t, &fakeLLM{}, tc.sender, store.NewMemory(), false)
+			n.Sync(context.Background())
+
+			if got := outcome(); got != 1 {
+				t.Errorf("reconciles_total{result=%q} = %v, want 1", tc.wantResult, got)
+			}
+		})
+	}
+}
+
+func TestSuccessfulReconcileRecordsSizeAndTimestamp(t *testing.T) {
+	timed := observations(t, metrics.ReconcileDuration)
+
+	sender := &fakeSender{emojis: map[string]string{"a": "1", "b": "2", "c": "3"}}
+	n := newTestNotifier(t, &fakeLLM{}, sender, store.NewMemory(), false)
+	n.Sync(context.Background())
+
+	if got := testutil.ToFloat64(metrics.ReconcileEmojis); got != 3 {
+		t.Errorf("reconcile_emojis = %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(metrics.LastReconcile); got == 0 {
+		t.Error("last_successful_reconcile_timestamp_seconds = 0 after a successful sync")
+	}
+	if got := timed(); got != 1 {
+		t.Errorf("reconcile_duration_seconds_count = %d, want 1", got)
+	}
+}
+
+// A failed sync must leave the freshness gauge alone, or an alert on
+// staleness would be silenced by the very failures it exists to catch.
+func TestFailedReconcileLeavesFreshnessGaugeUntouched(t *testing.T) {
+	freshness := delta(metrics.LastReconcile)
+
+	n := newTestNotifier(t, &fakeLLM{}, &fakeSender{listErr: errors.New("nope")}, store.NewMemory(), false)
+	n.Sync(context.Background())
+
+	if got := freshness(); got != 0 {
+		t.Errorf("last_successful_reconcile_timestamp_seconds moved by %v after a failed sync, want 0", got)
+	}
+}
+
+func TestThrottledSyncIsCounted(t *testing.T) {
+	throttled := delta(metrics.Reconciles.WithLabelValues("throttled"))
+	ok := delta(metrics.Reconciles.WithLabelValues("ok"))
+
+	sender := &fakeSender{emojis: map[string]string{"a": "1"}}
+	n := newTestNotifier(t, &fakeLLM{}, sender, store.NewMemory(), false)
+	n.Sync(context.Background())
+	n.syncIfStale(context.Background())
+
+	if got := throttled(); got != 1 {
+		t.Errorf("reconciles_total{result=\"throttled\"} = %v, want 1", got)
+	}
+	if got := ok(); got != 1 {
+		t.Errorf("reconciles_total{result=\"ok\"} = %v, want 1", got)
 	}
 }

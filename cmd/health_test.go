@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,8 +34,13 @@ func freeAddr(t *testing.T) string {
 
 func startTestHealthServer(t *testing.T, checker connectionChecker) string {
 	t.Helper()
+	return startTestHealthServerWithMetrics(t, checker, true)
+}
+
+func startTestHealthServerWithMetrics(t *testing.T, checker connectionChecker, enableMetrics bool) string {
+	t.Helper()
 	addr := freeAddr(t)
-	shutdown, err := startHealthServer(addr, checker)
+	shutdown, err := startHealthServer(addr, checker, enableMetrics)
 	if err != nil {
 		t.Fatalf("startHealthServer: %v", err)
 	}
@@ -130,14 +136,14 @@ func TestStartHealthServerReportsBindFailure(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 
-	if _, err := startHealthServer(ln.Addr().String(), &fakeChecker{}); err == nil {
+	if _, err := startHealthServer(ln.Addr().String(), &fakeChecker{}, true); err == nil {
 		t.Error("startHealthServer on an occupied port: got nil error, want failure")
 	}
 }
 
 func TestHealthServerShutdownIsGraceful(t *testing.T) {
 	addr := freeAddr(t)
-	shutdown, err := startHealthServer(addr, &fakeChecker{})
+	shutdown, err := startHealthServer(addr, &fakeChecker{}, true)
 	if err != nil {
 		t.Fatalf("startHealthServer: %v", err)
 	}
@@ -154,5 +160,41 @@ func TestHealthServerShutdownIsGraceful(t *testing.T) {
 	// The port must actually be released.
 	if _, err := http.Get(fmt.Sprintf("http://%s/healthz", addr)); err == nil {
 		t.Error("server still answering after shutdown")
+	}
+}
+
+func TestMetricsEndpointServesExposition(t *testing.T) {
+	addr := startTestHealthServer(t, &fakeChecker{})
+
+	code, body := get(t, addr, "/metrics")
+	if code != http.StatusOK {
+		t.Fatalf("GET /metrics = %d, want %d", code, http.StatusOK)
+	}
+	for _, want := range []string{
+		"# TYPE slackmoji_notifications_total counter",
+		"slackmoji_socket_connected",
+		"slackmoji_build_info{commit=",
+		// The default registry brings the runtime collectors with it,
+		// which is why there is no hand-rolled goroutine gauge.
+		"go_goroutines",
+		"process_start_time_seconds",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics body missing %q:\n%s", want, body)
+		}
+	}
+}
+
+// METRICS_ENABLED=false must actually withhold the endpoint, not just
+// stop recording, since the whole point is not exposing it on this port.
+func TestMetricsEndpointAbsentWhenDisabled(t *testing.T) {
+	addr := startTestHealthServerWithMetrics(t, &fakeChecker{}, false)
+
+	if code, _ := get(t, addr, "/metrics"); code != http.StatusNotFound {
+		t.Errorf("GET /metrics with metrics disabled = %d, want %d", code, http.StatusNotFound)
+	}
+	// The probes must still work.
+	if code, _ := get(t, addr, "/healthz"); code != http.StatusOK {
+		t.Errorf("GET /healthz = %d, want %d", code, http.StatusOK)
 	}
 }

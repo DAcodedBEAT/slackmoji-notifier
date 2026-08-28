@@ -4,12 +4,23 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/slack-go/slack/socketmode"
+
+	"github.com/particledecay/slackmoji-notifier/pkg/metrics"
 )
+
+// delta snapshots a counter or gauge and reports how far it has moved
+// since. The metrics are package-level and client_golang has no reset,
+// so every assertion here is a delta rather than an absolute value.
+func delta(c prometheus.Collector) func() float64 {
+	before := testutil.ToFloat64(c)
+	return func() float64 { return testutil.ToFloat64(c) - before }
+}
 
 func TestNewClientValidation(t *testing.T) {
 	for _, tc := range []struct {
@@ -33,7 +44,7 @@ func TestNewClientValidation(t *testing.T) {
 		},
 		{
 			name:    "negative workers",
-			opts:    []ClientOption{WithAPIToken("xoxb-x", "xapp-x"), WithChannel("#general"), WithWorkers(-1)},
+			opts:    []ClientOption{WithAPIToken("xoxb-x", "xapp-x"), WithChannel("#general"), func(c *Client) { c.workers = -1 }},
 			wantErr: true,
 		},
 	} {
@@ -58,7 +69,7 @@ func TestNewClientDefaultsWorkers(t *testing.T) {
 		t.Errorf("workers = %d, want %d", c.workers, defaultWorkers)
 	}
 
-	c, err = NewClient(WithAPIToken("xoxb-x", "xapp-x"), WithChannel("#general"), WithWorkers(2))
+	c, err = NewClient(WithAPIToken("xoxb-x", "xapp-x"), WithChannel("#general"), func(c *Client) { c.workers = 2 })
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -87,22 +98,6 @@ func TestSetEventHandlerRoundTrip(t *testing.T) {
 	c.SetEventHandler(nil)
 	if c.handler() != nil {
 		t.Error("handler() after SetEventHandler(nil): want nil")
-	}
-}
-
-func TestWithEventHandlerOption(t *testing.T) {
-	var got atomic.Bool
-	c, err := NewClient(
-		WithAPIToken("xoxb-x", "xapp-x"),
-		WithChannel("#general"),
-		WithEventHandler(func(context.Context, socketmode.Event) { got.Store(true) }),
-	)
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	c.handle(context.Background(), socketmode.Event{})
-	if !got.Load() {
-		t.Error("handler supplied via WithEventHandler was not invoked")
 	}
 }
 
@@ -340,19 +335,16 @@ func TestPartitionForSpreadsDistinctKeys(t *testing.T) {
 	}
 }
 
-// Keyless events carry no ordering requirement, so they should rotate
-// rather than pile onto partition 0.
-func TestPartitionForRotatesKeylessEvents(t *testing.T) {
+// Keyless events (socket-mode lifecycle only) all go to one partition.
+func TestPartitionForSendsKeylessEventsToOnePartition(t *testing.T) {
 	const partitions = 4
 	c := &Client{workers: partitions}
 	c.SetPartitionKey(keyed(""))
 
-	seen := map[int]bool{}
 	for range partitions * 2 {
-		seen[c.partitionFor(socketmode.Event{}, partitions)] = true
-	}
-	if len(seen) != partitions {
-		t.Errorf("keyless events used %d of %d partitions, want all", len(seen), partitions)
+		if got := c.partitionFor(socketmode.Event{}, partitions); got != 0 {
+			t.Fatalf("keyless event routed to partition %d, want 0", got)
+		}
 	}
 }
 
@@ -380,20 +372,6 @@ func TestSetPartitionKeyRoundTrip(t *testing.T) {
 	c.SetPartitionKey(nil)
 	if c.partitionKey() != nil {
 		t.Error("partitionKey() after SetPartitionKey(nil): want nil")
-	}
-}
-
-func TestWithPartitionKeyOption(t *testing.T) {
-	c, err := NewClient(
-		WithAPIToken("xoxb-x", "xapp-x"),
-		WithChannel("#general"),
-		WithPartitionKey(keyed("k")),
-	)
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	if c.partitionKey() == nil {
-		t.Error("WithPartitionKey did not install the function")
 	}
 }
 
@@ -451,5 +429,174 @@ func TestSameKeyEventsAreHandledInOrder(t *testing.T) {
 		if order[i] != want[i] {
 			t.Fatalf("event %d handled out of order: got %q, want %q (full order: %v)", i, order[i], want[i], order)
 		}
+	}
+}
+
+// --- backpressure and instrumentation -----------------------------------
+
+// A full partition is the one case where the receive loop stops making
+// progress, and therefore stops acking, and therefore makes Slack
+// redeliver. Blocking is the right behaviour — dropping would lose a
+// notification and diverting would reorder — but it has to be reported.
+func TestReceiveSurfacesQueueBackpressureWithoutDropping(t *testing.T) {
+	full := delta(metrics.EventQueueFull.WithLabelValues("0"))
+	dropped := delta(metrics.EventsDropped)
+
+	c := &Client{}
+	queue := make(chan socketmode.Event, 1)
+	queue <- socketmode.Event{Type: socketmode.EventType("already-queued")}
+
+	// Free a slot shortly after receive starts blocking, so the event is
+	// delivered rather than dropped.
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		<-queue
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		c.receive(context.Background(), socketmode.Event{Type: socketmode.EventType("blocked")}, []chan socketmode.Event{queue})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("receive never completed after the queue drained")
+	}
+
+	if got := full(); got != 1 {
+		t.Errorf("event_queue_full_total = %v, want 1", got)
+	}
+	if got := dropped(); got != 0 {
+		t.Errorf("events_dropped_total = %v, want 0: a full queue must block, not drop", got)
+	}
+	select {
+	case got := <-queue:
+		if got.Type != socketmode.EventType("blocked") {
+			t.Errorf("queued event = %q, want %q", got.Type, "blocked")
+		}
+	default:
+		t.Error("event was neither queued nor dropped")
+	}
+}
+
+// The uncontended path must not report backpressure.
+func TestReceiveDoesNotReportBackpressureWhenQueueHasRoom(t *testing.T) {
+	full := delta(metrics.EventQueueFull.WithLabelValues("0"))
+
+	c := &Client{}
+	queue := make(chan socketmode.Event, 4)
+	c.receive(context.Background(), socketmode.Event{Type: socketmode.EventTypeEventsAPI}, []chan socketmode.Event{queue})
+
+	if got := full(); got != 0 {
+		t.Errorf("event_queue_full_total = %v, want 0", got)
+	}
+}
+
+// Depth is tracked with explicit Inc/Dec rather than len(chan), so the
+// two halves have to agree: what receive adds, runWorker must remove.
+func TestQueueDepthReturnsToZeroAfterDraining(t *testing.T) {
+	depth := delta(metrics.EventQueueDepth.WithLabelValues("0"))
+
+	c := &Client{}
+	c.SetEventHandler(func(context.Context, socketmode.Event) {})
+	queue := make(chan socketmode.Event, 8)
+	queues := []chan socketmode.Event{queue}
+
+	const events = 5
+	for range events {
+		c.receive(context.Background(), socketmode.Event{Type: socketmode.EventTypeEventsAPI}, queues)
+	}
+	if got := depth(); got != events {
+		t.Errorf("queue depth after %d enqueues = %v, want %d", events, got, events)
+	}
+
+	close(queue)
+	c.runWorker(context.Background(), "0", queue)
+
+	if got := depth(); got != 0 {
+		t.Errorf("queue depth after draining = %v, want 0", got)
+	}
+}
+
+// An event dropped at shutdown was already acked, so it is a lost
+// notification and must be counted as one.
+func TestDroppedEventsAreCounted(t *testing.T) {
+	dropped := delta(metrics.EventsDropped)
+
+	c := &Client{}
+	queue := make(chan socketmode.Event) // unbuffered, nobody reading
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	c.receive(ctx, socketmode.Event{Type: socketmode.EventTypeEventsAPI}, []chan socketmode.Event{queue})
+
+	if got := dropped(); got != 1 {
+		t.Errorf("events_dropped_total = %v, want 1", got)
+	}
+}
+
+func TestReceiveCountsEventsByType(t *testing.T) {
+	eventsAPI := delta(metrics.SocketEventsReceived.WithLabelValues(string(socketmode.EventTypeEventsAPI)))
+	hello := delta(metrics.SocketEventsReceived.WithLabelValues(string(socketmode.EventTypeHello)))
+
+	c := &Client{}
+	queue := make(chan socketmode.Event, 4)
+	queues := []chan socketmode.Event{queue}
+
+	c.receive(context.Background(), socketmode.Event{Type: socketmode.EventTypeEventsAPI}, queues)
+	c.receive(context.Background(), socketmode.Event{Type: socketmode.EventTypeEventsAPI}, queues)
+	c.receive(context.Background(), socketmode.Event{Type: socketmode.EventTypeHello}, queues)
+
+	if got := eventsAPI(); got != 2 {
+		t.Errorf("events_api count = %v, want 2", got)
+	}
+	if got := hello(); got != 1 {
+		t.Errorf("hello count = %v, want 1", got)
+	}
+}
+
+// The gauge behind /readyz and the disconnect counter must move with the
+// connection, and only on an actual transition.
+func TestConnectionMetricsFollowTransitions(t *testing.T) {
+	disconnects := delta(metrics.SocketDisconnects)
+
+	c := &Client{}
+	c.trackConnection(socketmode.Event{Type: socketmode.EventTypeConnected})
+	if got := testutil.ToFloat64(metrics.SocketConnected); got != 1 {
+		t.Errorf("socket_connected after connect = %v, want 1", got)
+	}
+
+	// A repeat Connected is not a new transition.
+	c.trackConnection(socketmode.Event{Type: socketmode.EventTypeHello})
+	if got := disconnects(); got != 0 {
+		t.Errorf("disconnects_total = %v, want 0", got)
+	}
+
+	c.trackConnection(socketmode.Event{Type: socketmode.EventTypeDisconnect})
+	if got := testutil.ToFloat64(metrics.SocketConnected); got != 0 {
+		t.Errorf("socket_connected after disconnect = %v, want 0", got)
+	}
+	if got := disconnects(); got != 1 {
+		t.Errorf("disconnects_total = %v, want 1", got)
+	}
+
+	// And a repeat Disconnect must not double-count.
+	c.trackConnection(socketmode.Event{Type: socketmode.EventTypeConnectionError})
+	if got := disconnects(); got != 1 {
+		t.Errorf("disconnects_total after a repeat disconnect = %v, want 1", got)
+	}
+}
+
+func TestHandlerPanicsAreCounted(t *testing.T) {
+	panics := delta(metrics.HandlerPanics)
+
+	c := &Client{}
+	c.SetEventHandler(func(context.Context, socketmode.Event) { panic("boom") })
+	c.handle(context.Background(), socketmode.Event{Type: socketmode.EventTypeEventsAPI})
+
+	if got := panics(); got != 1 {
+		t.Errorf("handler_panics_total = %v, want 1", got)
 	}
 }

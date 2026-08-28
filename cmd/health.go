@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+
+	"github.com/particledecay/slackmoji-notifier/pkg/metrics"
 )
 
 // connectionChecker reports whether the underlying dependency (the Slack
@@ -16,7 +18,8 @@ type connectionChecker interface {
 	IsConnected() bool
 }
 
-// startHealthServer starts an HTTP server exposing /healthz and /readyz.
+// startHealthServer starts an HTTP server exposing /healthz, /readyz and,
+// when enableMetrics is set, /metrics.
 //
 // /healthz always returns 200 as long as the process is serving: it is a
 // liveness signal, decoupled from any external dependency. Gating it on
@@ -28,12 +31,21 @@ type connectionChecker interface {
 // otherwise, so k8s can pull the pod out of service (or delay initial
 // admission) while the socket is down without terminating the process.
 //
+// /metrics serves Prometheus text exposition. It shares this listener
+// rather than opening a second one: there is nothing sensitive in the
+// metric set (no emoji names, no tokens, no channel contents), and one
+// port is one thing to configure, probe and firewall. Set
+// METRICS_ENABLED=false to withhold it.
+//
 // The server binds synchronously so bind failures propagate to the caller;
 // requests are then served in a background goroutine. The returned
 // shutdown function performs a graceful http.Server.Shutdown bounded by
 // the caller-supplied context.
-func startHealthServer(addr string, checker connectionChecker) (shutdown func(context.Context) error, err error) {
+func startHealthServer(addr string, checker connectionChecker, enableMetrics bool) (shutdown func(context.Context) error, err error) {
 	mux := http.NewServeMux()
+	if enableMetrics {
+		mux.Handle("/metrics", metrics.Handler())
+	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))

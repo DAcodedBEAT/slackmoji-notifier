@@ -11,12 +11,14 @@ import (
 
 	"github.com/rs/zerolog/log"
 	"github.com/slack-go/slack"
+
+	"github.com/particledecay/slackmoji-notifier/pkg/metrics"
 )
 
-type Attachment struct {
-	ImageURL string
-	Text     string
-}
+// Attachment is slack-go's attachment type. Aliased rather than
+// mirrored: this package already speaks slack-go, so a parallel struct
+// bought nothing but a conversion loop.
+type Attachment = slack.Attachment
 
 // MessageContent represents the content of a Slack message
 type MessageContent struct {
@@ -37,10 +39,18 @@ const (
 func (c *Client) SendMessage(ctx context.Context, content MessageContent) error {
 	opts := buildMessageOptions(content)
 
-	return retrySend(ctx, sendMessageMaxAttempts, sendMessageBaseBackoff, sendMessageMaxBackoff, func(ctx context.Context) error {
+	err := retrySend(ctx, sendMessageMaxAttempts, sendMessageBaseBackoff, sendMessageMaxBackoff, func(ctx context.Context) error {
 		_, _, err := c.api.PostMessageContext(ctx, c.channel, opts...)
 		return err
 	})
+	// Counted here rather than inside retrySend so one message is one
+	// observation regardless of how many attempts it took.
+	if err != nil {
+		metrics.SlackMessages.WithLabelValues("failed").Inc()
+		return err
+	}
+	metrics.SlackMessages.WithLabelValues("sent").Inc()
+	return nil
 }
 
 // buildMessageOptions translates our MessageContent into slack-go
@@ -51,14 +61,7 @@ func buildMessageOptions(content MessageContent) []slack.MsgOption {
 	if len(content.Attachments) == 0 {
 		return opts
 	}
-	attachments := make([]slack.Attachment, 0, len(content.Attachments))
-	for _, a := range content.Attachments {
-		attachments = append(attachments, slack.Attachment{
-			ImageURL: a.ImageURL,
-			Text:     a.Text,
-		})
-	}
-	return append(opts, slack.MsgOptionAttachments(attachments...))
+	return append(opts, slack.MsgOptionAttachments(content.Attachments...))
 }
 
 // retrySend runs fn with exponential backoff. It retries on rate-limit,

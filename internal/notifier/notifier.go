@@ -14,6 +14,7 @@ import (
 	"github.com/slack-go/slack/socketmode"
 
 	"github.com/particledecay/slackmoji-notifier/pkg/llm"
+	"github.com/particledecay/slackmoji-notifier/pkg/metrics"
 	"github.com/particledecay/slackmoji-notifier/pkg/slack"
 	"github.com/particledecay/slackmoji-notifier/pkg/store"
 )
@@ -217,6 +218,7 @@ func (n *Notifier) syncIfStale(ctx context.Context) {
 
 	if !last.IsZero() {
 		if age := now.Sub(last); age < minSyncInterval {
+			metrics.Reconciles.WithLabelValues("throttled").Inc()
 			log.Debug().Dur("since_last_sync", age).Msg("skipping reconciliation; last sync is recent")
 			return
 		}
@@ -241,6 +243,7 @@ func (n *Notifier) Sync(ctx context.Context) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
+		metrics.Reconciles.WithLabelValues("list_error").Inc()
 		log.Warn().Err(err).Msg("emoji reconciliation failed; continuing")
 		return
 	}
@@ -250,6 +253,7 @@ func (n *Notifier) Sync(ctx context.Context) {
 	// failures. Reconcile treats it as a no-op, but bail early so we
 	// don't record a bogus successful sync time.
 	if len(emojis) == 0 {
+		metrics.Reconciles.WithLabelValues("empty").Inc()
 		log.Warn().Msg("emoji.list returned no emojis; skipping reconciliation")
 		return
 	}
@@ -262,13 +266,23 @@ func (n *Notifier) Sync(ctx context.Context) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
+		metrics.StoreErrors.WithLabelValues("reconcile").Inc()
+		metrics.Reconciles.WithLabelValues("error").Inc()
 		log.Error().Err(err).Msg("failed to reconcile emojis into store during sync")
 		return
 	}
 
+	done := n.clock()
 	n.mu.Lock()
-	n.lastSyncAt = n.now()
+	n.lastSyncAt = done
 	n.mu.Unlock()
+
+	metrics.Reconciles.WithLabelValues("ok").Inc()
+	metrics.ReconcileEmojis.Set(float64(len(names)))
+	// Timed from listedAt, which was captured before emoji.list, so this
+	// covers the API call and the store write together.
+	metrics.ReconcileDuration.Observe(done.Sub(listedAt).Seconds())
+	metrics.LastReconcile.Set(float64(done.Unix()))
 
 	log.Info().Int("total", len(names)).Msg("emoji reconciliation complete")
 }
@@ -323,6 +337,8 @@ func (n *Notifier) handleSocketModeEvent(ctx context.Context, event socketmode.E
 		return
 	}
 
+	metrics.EmojiEvents.WithLabelValues(emojiSubtypeLabel(ev.Subtype)).Inc()
+
 	// Handled emoji_changed subtypes:
 	//   - "add":    a new custom emoji was added; notify.
 	//   - "remove": one or more emojis were removed (populated in ev.Names);
@@ -342,9 +358,21 @@ func (n *Notifier) handleSocketModeEvent(ctx context.Context, event socketmode.E
 	}
 }
 
+// emojiSubtypeLabel keeps the emoji_events_total label set closed.
+// Slack can add a subtype at any time, and passing the raw payload value
+// through would let a value we do nothing with create a new series.
+func emojiSubtypeLabel(subtype string) string {
+	switch subtype {
+	case "add", "remove", "rename":
+		return subtype
+	}
+	return "other"
+}
+
 func (n *Notifier) handleRemovedEmojis(ctx context.Context, names []string) {
 	for _, name := range names {
 		if err := n.store.MarkUnknown(ctx, name); err != nil {
+			metrics.StoreErrors.WithLabelValues("mark_unknown").Inc()
 			log.Error().Err(err).Str("emoji", name).Msg("failed to mark emoji removed")
 			continue
 		}
@@ -364,6 +392,7 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 	}
 	if oldName != "" {
 		if err := n.store.MarkUnknown(ctx, oldName); err != nil {
+			metrics.StoreErrors.WithLabelValues("mark_unknown").Inc()
 			log.Error().Err(err).Str("emoji", oldName).Msg("failed to mark renamed emoji removed; aborting rename to avoid inconsistent state")
 			return
 		}
@@ -371,12 +400,14 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 
 	isNew, err := n.store.MarkSeen(ctx, newName)
 	if err != nil {
+		metrics.StoreErrors.WithLabelValues("mark_seen").Inc()
 		log.Error().Err(err).Str("emoji", newName).Msg("failed to mark renamed emoji seen")
 		// Half-applied state: restore oldName so re-adds still notify.
 		n.restoreMarkSeen(ctx, oldName, "markseen-newname")
 		return
 	}
 	if !isNew {
+		metrics.Notifications.WithLabelValues("duplicate").Inc()
 		log.Debug().Str("old_name", oldName).Str("new_name", newName).Msg("rename target already known; not notifying")
 		return
 	}
@@ -394,6 +425,7 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 
 	log.Info().Str("old_name", oldName).Str("new_name", newName).Msg("handling emoji rename")
 	if n.logOnly {
+		metrics.Notifications.WithLabelValues("log_only").Inc()
 		return
 	}
 
@@ -407,13 +439,16 @@ func (n *Notifier) handleRenamedEmoji(ctx context.Context, oldName, newName, val
 		Attachments: emojiAttachment(value, newName),
 	}
 	if err := n.slackClient.SendMessage(ctx, msg); err != nil {
+		metrics.Notifications.WithLabelValues("failed").Inc()
 		log.Error().Err(err).Msg("failed to send rename message to Slack")
 		// Roll both sides back so the next event can retry cleanly.
 		// Both compensating writes detach from ctx so shutdown/timeout
 		// cancellation doesn't skip them.
 		n.rollbackMarkSeen(ctx, newName, "slack")
 		n.restoreMarkSeen(ctx, oldName, "slack")
+		return
 	}
+	metrics.Notifications.WithLabelValues("sent").Inc()
 }
 
 // restoreMarkSeen re-marks name as known, used to undo a MarkUnknown
@@ -426,6 +461,7 @@ func (n *Notifier) restoreMarkSeen(parent context.Context, name, reason string) 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), rollbackTimeout)
 	defer cancel()
 	if _, err := n.store.MarkSeen(ctx, name); err != nil {
+		metrics.StoreErrors.WithLabelValues("mark_seen").Inc()
 		log.Error().Err(err).Str("emoji", name).Str("reason", reason).Msg("failed to restore emoji as known; store may be inconsistent")
 	}
 }
@@ -433,10 +469,12 @@ func (n *Notifier) restoreMarkSeen(parent context.Context, name, reason string) 
 func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 	isNew, err := n.store.MarkSeen(ctx, name)
 	if err != nil {
+		metrics.StoreErrors.WithLabelValues("mark_seen").Inc()
 		log.Error().Err(err).Str("emoji", name).Msg("failed to mark emoji seen")
 		return
 	}
 	if !isNew {
+		metrics.Notifications.WithLabelValues("duplicate").Inc()
 		log.Debug().Str("emoji", name).Msg("ignoring known emoji")
 		return
 	}
@@ -456,16 +494,24 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 	log.Info().Str("emoji", name).Msg("handling new emoji")
 
 	if n.logOnly {
+		metrics.Notifications.WithLabelValues("log_only").Inc()
 		log.Info().Str("emoji", name).Msg("logOnly: skipping LLM and Slack send")
 		return
 	}
 
+	start := n.clock()
 	sentence, err := n.llmClient.GenerateCompletion(ctx, "emoji name: "+name)
+	// Observed for failures too: a provider that times out is exactly
+	// the case where the latency distribution is worth having.
+	metrics.LLMDuration.Observe(n.clock().Sub(start).Seconds())
 	if err != nil {
+		metrics.LLMRequests.WithLabelValues("error").Inc()
+		metrics.Notifications.WithLabelValues("failed").Inc()
 		log.Error().Err(err).Msg("failed to generate sentence")
 		n.rollbackMarkSeen(ctx, name, "llm")
 		return
 	}
+	metrics.LLMRequests.WithLabelValues("ok").Inc()
 
 	messageContent := slack.MessageContent{
 		Text:        fmt.Sprintf("*NEW EMOJI ADDED!*\n*Example Usage:*\n%s", sanitizeForSlack(sentence)),
@@ -473,10 +519,12 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 	}
 
 	if err := n.slackClient.SendMessage(ctx, messageContent); err != nil {
+		metrics.Notifications.WithLabelValues("failed").Inc()
 		log.Error().Err(err).Msg("failed to send message to Slack")
 		n.rollbackMarkSeen(ctx, name, "slack")
 		return
 	}
+	metrics.Notifications.WithLabelValues("sent").Inc()
 	log.Debug().Str("emoji", name).Msg("message sent")
 }
 
@@ -531,9 +579,14 @@ func sanitizeForSlack(s string) string {
 // request ctx (e.g. on shutdown), otherwise the emoji would remain in
 // known=1 state with no notification ever sent.
 func (n *Notifier) rollbackMarkSeen(parent context.Context, name, reason string) {
+	// Counted here and not in restoreMarkSeen, so that one failed
+	// notification is one rollback: the rename path calls both helpers
+	// for a single failure.
+	metrics.Rollbacks.WithLabelValues(reason).Inc()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), rollbackTimeout)
 	defer cancel()
 	if err := n.store.MarkUnknown(ctx, name); err != nil {
+		metrics.StoreErrors.WithLabelValues("mark_unknown").Inc()
 		log.Error().Err(err).Str("emoji", name).Str("reason", reason).Msg("rollback failed; emoji stuck as seen")
 	}
 }

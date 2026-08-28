@@ -29,19 +29,26 @@ func init() {
 	rootCmd.AddCommand(listenCmd)
 }
 
-func createLLMClient(cfg *config.Config) (llm.LLMClient, error) {
-	p := cfg.Provider
-	switch cfg.LLMProvider {
-	case "openai":
-		return llm.NewOpenAIClient(p.APIKey, p.Model, p.BaseURL, cfg.SystemPrompt, p.MaxTokens), nil
-	case "ollama":
-		return llm.NewOllamaClient(p.Model, p.BaseURL, cfg.SystemPrompt), nil
-	case "anthropic":
-		return llm.NewAnthropicClient(p.APIKey, p.Model, cfg.SystemPrompt, p.MaxTokens), nil
-	case "googleai":
-		return llm.NewGoogleAIClient(p.APIKey, p.Model, cfg.SystemPrompt, p.MaxTokens), nil
+// llmConfig maps the app's env-derived config onto the llm package's own
+// Config, keeping pkg/llm free of any dependency on how this binary
+// happens to be configured.
+//
+// Pure and separate from createLLMClient so the mapping is testable:
+// APIKey, Model, BaseURL and SystemPrompt are all strings, so
+// transposing two of them compiles cleanly and fails only when a
+// request is made.
+func llmConfig(cfg *config.Config) llm.Config {
+	return llm.Config{
+		APIKey:       cfg.Provider.APIKey,
+		Model:        cfg.Provider.Model,
+		BaseURL:      cfg.Provider.BaseURL,
+		SystemPrompt: cfg.SystemPrompt,
+		MaxTokens:    cfg.Provider.MaxTokens,
 	}
-	return nil, fmt.Errorf("unsupported LLM provider: %s", cfg.LLMProvider)
+}
+
+func createLLMClient(cfg *config.Config) (llm.LLMClient, error) {
+	return llm.New(cfg.LLMProvider, llmConfig(cfg))
 }
 
 func createEmojiStore(cfg *config.Config) (store.EmojiStore, error) {
@@ -109,9 +116,10 @@ func runListen(cmd *cobra.Command, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Optional HTTP health server. Empty HEALTH_ADDR disables it.
+	// Optional HTTP health server, which also carries /metrics. Empty
+	// HEALTH_ADDR disables both.
 	if cfg.HealthAddr != "" {
-		shutdownHealth, err := startHealthServer(cfg.HealthAddr, slackClient)
+		shutdownHealth, err := startHealthServer(cfg.HealthAddr, slackClient, cfg.MetricsEnabled)
 		if err != nil {
 			return fmt.Errorf("failed to start health server on %s: %w", cfg.HealthAddr, err)
 		}
