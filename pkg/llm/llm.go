@@ -2,7 +2,9 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/zendev-sh/goai"
 	goaiprovider "github.com/zendev-sh/goai/provider"
@@ -97,5 +99,8 @@ func (c *GoAIClient) GenerateCompletion(ctx context.Context, message string) (st
 		return "", fmt.Errorf("failed to generate text: %w", err)
 	}
 
+	if strings.TrimSpace(result.Text) == "" {
+		return "", errors.New("LLM returned empty text")
+	}
 	return result.Text, nil
 }

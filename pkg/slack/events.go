@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog/log"
 	"github.com/slack-go/slack/socketmode"
@@ -38,6 +39,8 @@ const (
 	// handled. Deep enough to absorb a burst of an emoji pack upload
 	// without making the receive loop wait on a worker.
 	eventQueueDepth = 64
+	// drainTimeout bounds how long shutdown waits for queued events.
+	drainTimeout = 15 * time.Second
 )
 
 // ListenForEvents drives the socket mode connection and dispatches events
@@ -51,8 +54,13 @@ const (
 // All workers have returned by the time this function does, so it is
 // safe for the caller to tear down handler dependencies (the store, for
 // instance) once it returns.
-func (c *Client) ListenForEvents(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
+func (c *Client) ListenForEvents(parent context.Context) error {
+	// Handlers run on a context detached from parent so that SIGTERM does
+	// not fail every already-acked event still queued; drainTimeout bounds
+	// how long shutdown waits for them.
+	handlerCtx, stopHandlers := context.WithCancel(context.WithoutCancel(parent))
+	defer stopHandlers()
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer func() {
 		c.connected.Store(false)
@@ -73,11 +81,7 @@ func (c *Client) ListenForEvents(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i := range queues {
 		queues[i] = make(chan socketmode.Event, eventQueueDepth)
-		wg.Add(1)
-		go func(in <-chan socketmode.Event, partition string) {
-			defer wg.Done()
-			c.runWorker(ctx, partition, in)
-		}(queues[i], strconv.Itoa(i))
+		wg.Go(func() { c.runWorker(handlerCtx, strconv.Itoa(i), queues[i]) })
 	}
 	// Registered last, so it runs first on return: drain the workers
 	// before the deferred cancel() above pulls the context out from
@@ -86,7 +90,15 @@ func (c *Client) ListenForEvents(ctx context.Context) error {
 		for _, q := range queues {
 			close(q)
 		}
-		wg.Wait()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(drainTimeout):
+			log.Warn().Dur("timeout", drainTimeout).Msg("drain timed out; cancelling in-flight handlers")
+			stopHandlers()
+			<-done
+		}
 	}()
 
 	for {
@@ -147,9 +159,12 @@ func (c *Client) receive(ctx context.Context, evt socketmode.Event, queues []cha
 	queue := queues[partition]
 	label := strconv.Itoa(partition)
 
+	// Inc before the send: the worker's Dec can otherwise run first and
+	// push the gauge negative.
+	gauge := metrics.EventQueueDepth.WithLabelValues(label)
+	gauge.Inc()
 	select {
 	case queue <- evt:
-		metrics.EventQueueDepth.WithLabelValues(label).Inc()
 		return
 	default:
 		// Queue full; fall through to the blocking path below.

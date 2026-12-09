@@ -16,10 +16,10 @@ coverage: test
 	go tool cover -html=coverage.out
 
 build:
-	go tool github.com/goreleaser/goreleaser/v2 build --single-target --snapshot --clean
+	go run github.com/goreleaser/goreleaser/v2@v2.17.0 build --single-target --snapshot --clean
 
 goreleaser-check:
-	go tool github.com/goreleaser/goreleaser/v2 check
+	go run github.com/goreleaser/goreleaser/v2@v2.17.0 check
 
 # Requires gitleaks: https://github.com/gitleaks/gitleaks
 secrets:

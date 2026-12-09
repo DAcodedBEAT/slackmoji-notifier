@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -123,7 +124,12 @@ func loadAPIProvider(provider, defaultModel string, defaultMax int, defaultBaseU
 	}
 	ev := log.Info().Str("provider", provider).Str("model", p.Model)
 	if p.BaseURL != "" {
-		ev = ev.Str("baseURL", p.BaseURL)
+		// Redacted() masks any user:password embedded in the URL.
+		redacted := p.BaseURL
+		if u, err := url.Parse(p.BaseURL); err == nil {
+			redacted = u.Redacted()
+		}
+		ev = ev.Str("baseURL", redacted)
 	}
 	ev.Msg("configured")
 	return p
@@ -185,6 +191,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Provider.Model == "" {
 		return fmt.Errorf("%s_MODEL is not set", prefix)
+	}
+	if c.Provider.BaseURL != "" {
+		if u, err := url.Parse(c.Provider.BaseURL); err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("%s_BASE_URL is not a valid absolute URL", prefix)
+		}
 	}
 	return nil
 }

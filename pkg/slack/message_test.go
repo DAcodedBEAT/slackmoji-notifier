@@ -167,6 +167,23 @@ func TestRetrySendRetriesTransientThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestRetrySendFailsFastWhenRetryAfterExceedsDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	calls := 0
+	start := time.Now()
+	err := retrySend(ctx, 5, time.Millisecond, time.Millisecond, func(context.Context) error {
+		calls++
+		return &slack.RateLimitedError{RetryAfter: time.Minute}
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("err=%v calls=%d, want an error after 1 call", err, calls)
+	}
+	if time.Since(start) > 40*time.Millisecond {
+		t.Errorf("slept instead of failing fast: %s", time.Since(start))
+	}
+}
+
 func TestRetrySendStopsImmediatelyOnPermanentError(t *testing.T) {
 	calls := 0
 	permanent := slack.StatusCodeError{Code: 400, Status: "400"}

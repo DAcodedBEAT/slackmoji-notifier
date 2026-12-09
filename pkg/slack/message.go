@@ -93,6 +93,10 @@ func retrySend(ctx context.Context, maxAttempts int, baseBackoff, maxBackoff tim
 		if attempt == maxAttempts {
 			break
 		}
+		// Waiting past the deadline only burns the budget; fail now.
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < wait {
+			return fmt.Errorf("slack SendMessage: retry wait %s exceeds remaining deadline: %w", wait, err)
+		}
 
 		log.Warn().Err(err).Int("attempt", attempt).Int("max_attempts", maxAttempts).Dur("backoff", wait).Msg("transient slack error, retrying")
 

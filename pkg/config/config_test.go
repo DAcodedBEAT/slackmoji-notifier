@@ -217,6 +217,11 @@ func TestValidate(t *testing.T) {
 			wantErr: "SLACK_CHANNEL",
 		},
 		{
+			name:    "malformed base url",
+			env:     validSlack(map[string]string{"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "not a url"}),
+			wantErr: "OPENAI_BASE_URL",
+		},
+		{
 			name:    "openai without key",
 			env:     validSlack(nil),
 			wantErr: "OPENAI_API_KEY",

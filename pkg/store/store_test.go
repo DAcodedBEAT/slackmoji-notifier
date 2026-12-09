@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -329,4 +331,59 @@ func TestReconcileStillPrunesEntriesOlderThanTheListing(t *testing.T) {
 			t.Error("stale entry was not pruned; a re-add would never notify")
 		}
 	})
+}
+
+// A '?' or '#' in the path must not be parsed as DSN syntax.
+func TestSQLiteHandlesSpecialCharsInPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "we?ird#na%me.db")
+	s, err := NewSQLite(path)
+	if err != nil {
+		t.Fatalf("NewSQLite(%q): %v", path, err)
+	}
+	defer func() { _ = s.Close() }()
+	if !mustMarkSeen(t, s, "a") {
+		t.Error("first sighting should be new")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("db not created at requested path: %v", err)
+	}
+}
+
+func TestSQLiteRejectsNewerSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "emoji.db")
+	s, err := NewSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO app_version(version, applied_at) VALUES(9999, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if s, err := NewSQLite(path); err == nil {
+		_ = s.Close()
+		t.Fatal("want error opening a database newer than the binary")
+	}
+}
+
+// Several processes starting at once must all end up on the same schema
+// without any of them failing on "table already exists".
+func TestSQLiteConcurrentOpenMigratesOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "emoji.db")
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			s, err := NewSQLite(path)
+			if err != nil {
+				errs <- err
+				return
+			}
+			_ = s.Close()
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent open: %v", err)
+	}
 }

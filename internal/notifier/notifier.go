@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -495,6 +496,13 @@ func (n *Notifier) handleNewEmoji(ctx context.Context, name, value string) {
 		return
 	}
 
+	// Names reach the LLM prompt, so refuse anything Slack itself would not
+	// allow rather than pass attacker-shaped text to the model.
+	if !validEmojiName.MatchString(name) {
+		log.Warn().Str("emoji", name).Msg("invalid emoji name; skipping notification")
+		return
+	}
+
 	start := n.clock()
 	sentence, err := n.llmClient.GenerateCompletion(ctx, "emoji name: "+name)
 	// Observed for failures too: a provider that times out is exactly
@@ -581,25 +589,24 @@ func appendSize(url string) string {
 	return url + "?size=512"
 }
 
-// sanitizeForSlack neutralizes Slack broadcast triggers in
+// validEmojiName is Slack's own emoji-name charset and length limit.
+var validEmojiName = regexp.MustCompile(`^[a-z0-9_+'-]{1,100}$`)
+
+// slackControl inserts a zero-width space inside every Slack control-token
+// opener (<!channel|x>, <!subteam^ID>, <@U…>, <#C…>) so it renders as
+// literal text instead of a ping or link. It matches the opener rather
+// than a fixed list of literals.
+var slackControl = strings.NewReplacer(
+	"<!", "<!\u200b",
+	"<@", "<\u200b@",
+	"<#", "<\u200b#",
+)
+
+// sanitizeForSlack neutralizes Slack broadcast and mention triggers in
 // LLM-generated content so an unlucky (or malicious) emoji name can't
-// coax the model into producing a message that @-mentions channels or
-// users. Slack renders <!channel>, <!here>, <!everyone>, and
-// <@USERID> as pings; break the leading punctuation so they render
-// as literal text. Keep the transformation minimal so intentional
-// user @-tokens still read normally.
+// coax the model into pinging channels or users.
 func sanitizeForSlack(s string) string {
-	// zws is a zero-width space; inserting it inside Slack's control
-	// tokens breaks parsing so <!channel> renders as literal text
-	// instead of a broadcast ping.
-	const zws = "\u200b"
-	replacer := strings.NewReplacer(
-		"<!channel>", "<!"+zws+"channel>",
-		"<!here>", "<!"+zws+"here>",
-		"<!everyone>", "<!"+zws+"everyone>",
-		"<@", "<"+zws+"@",
-	)
-	return replacer.Replace(s)
+	return slackControl.Replace(s)
 }
 
 // rollbackMarkSeen reverses a MarkSeen when downstream notification

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,10 +16,12 @@ import (
 // migrations are applied in order. Append new entries; never edit or
 // reorder existing ones. The version column in app_version records the
 // highest migration applied.
-var migrations = []struct {
+type migration struct {
 	version int
 	sql     string
-}{
+}
+
+var migrations = []migration{
 	{
 		version: 1,
 		sql: `CREATE TABLE emojis (
@@ -49,7 +52,11 @@ func NewSQLite(path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("create parent dir for %q: %w", resolved, err)
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)", resolved)
+	// Opaque + url.Values keeps '?', '#' and '%' in the path from corrupting
+	// the URI. synchronous(NORMAL) is safe under WAL; losing the last commit
+	// on power loss only means one emoji is re-announced.
+	q := url.Values{"_pragma": {"journal_mode(WAL)", "busy_timeout(5000)", "foreign_keys(on)", "synchronous(NORMAL)"}, "_txlock": {"immediate"}}
+	dsn := (&url.URL{Scheme: "file", Opaque: (&url.URL{Path: resolved}).EscapedPath(), RawQuery: q.Encode()}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite at %q: %w", resolved, err)
@@ -92,26 +99,42 @@ func migrate(db *sql.DB) error {
 	if err := db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM app_version`).Scan(&current); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
+	if latest := migrations[len(migrations)-1].version; current > latest {
+		return fmt.Errorf("database schema v%d is newer than this binary (v%d)", current, latest)
+	}
 
 	for _, m := range migrations {
-		if m.version <= current {
-			continue
+		if err := applyMigration(db, m); err != nil {
+			return err
 		}
-		tx, err := db.Begin()
-		if err != nil {
-			return fmt.Errorf("begin migration %d: %w", m.version, err)
-		}
-		if _, err := tx.Exec(m.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("apply migration %d: %w", m.version, err)
-		}
-		if _, err := tx.Exec(`INSERT INTO app_version(version, applied_at) VALUES(?, ?)`, m.version, time.Now().Unix()); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration %d: %w", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %d: %w", m.version, err)
-		}
+	}
+	return nil
+}
+
+// applyMigration re-checks the version inside an immediate transaction so
+// concurrent starters serialize instead of both applying the same migration.
+func applyMigration(db *sql.DB, m migration) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin migration %d: %w", m.version, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var current int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM app_version`).Scan(&current); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if m.version <= current {
+		return nil
+	}
+	if _, err := tx.Exec(m.sql); err != nil {
+		return fmt.Errorf("apply migration %d: %w", m.version, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO app_version(version, applied_at) VALUES(?, ?)`, m.version, time.Now().Unix()); err != nil {
+		return fmt.Errorf("record migration %d: %w", m.version, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %d: %w", m.version, err)
 	}
 	return nil
 }
