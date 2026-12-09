@@ -3,7 +3,7 @@
   "title": "slackmoji-notifier values",
   "description": "Schema for the slackmoji-notifier Helm chart values.",
   "type": "object",
-  "additionalProperties": true,
+  "additionalProperties": false,
   "required": [
     "replicaCount",
     "image",
@@ -355,7 +355,23 @@
     },
     "logFormat": {
       "type": "string",
-      "description": "Log output format. \"json\" emits structured logs; anything else uses the console writer."
+      "description": "Log output format. \"json\" emits structured logs; anything else uses the console writer.",
+      "enum": [
+        "json",
+        "console"
+      ]
+    },
+    "strategy": {
+      "type": "object",
+      "description": "Deployment update strategy. Empty picks Recreate with persistence, else RollingUpdate."
+    },
+    "volumes": {
+      "type": "array",
+      "description": "Extra pod volumes."
+    },
+    "volumeMounts": {
+      "type": "array",
+      "description": "Extra container volume mounts."
     }
   },
   "allOf": [

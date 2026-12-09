@@ -24,8 +24,11 @@ spec:
   template:
     metadata:
       {{- $scrape := and .Values.metrics.enabled .Values.metrics.podAnnotations .Values.health.enabled }}
-      {{- if or .Values.podAnnotations $scrape }}
+      {{- if or .Values.podAnnotations $scrape .Values.secret.createSecret }}
       annotations:
+        {{- if .Values.secret.createSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
         {{- if $scrape }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.health.port | quote }}

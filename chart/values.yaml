@@ -20,7 +20,7 @@ image:
   repository: particledecay/slackmoji-notifier
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
-  tag: "0.4.0"
+  tag: ""
 
 imagePullSecrets: []
 nameOverride: ""
@@ -130,8 +130,23 @@ readinessProbe:
 
 podAnnotations: {}
 podLabels: {}
-podSecurityContext: {}
-securityContext: {}
+# The image runs as uid 10001. fsGroup makes a mounted PVC writable by it.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# Extra volumes / mounts, appended to the chart's own.
+volumes: []
+volumeMounts: []
 nodeSelector: {}
 tolerations: []
 affinity: {}

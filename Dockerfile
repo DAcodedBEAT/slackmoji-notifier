@@ -1,8 +1,6 @@
+# syntax=docker/dockerfile:1
 # Build stage
-FROM golang:1.26-alpine AS builder
-
-# Install git and SSL certificates
-RUN apk update && apk add --no-cache git ca-certificates
+FROM golang:1.26.11-alpine AS builder
 
 # Set the working directory
 WORKDIR /app
@@ -11,7 +9,7 @@ WORKDIR /app
 COPY go.mod go.sum ./
 
 # Download dependencies
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 # Copy the source code
 COPY . .
@@ -21,17 +19,19 @@ ARG VERSION
 ARG BUILD_DATE
 
 # Build the application
-RUN CGO_ENABLED=0 GOOS=linux go build \
-    -a -installsuffix cgo \
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags "-s -w -X github.com/particledecay/slackmoji-notifier/pkg/build.Version=${VERSION} -X github.com/particledecay/slackmoji-notifier/pkg/build.Date=${BUILD_DATE}" \
     -o main .
 
 # Final stage
-FROM alpine:latest
+FROM alpine:3.22
 
-# Install SSL certificates
-RUN apk update && apk add --no-cache ca-certificates
+# CA certs for TLS; unprivileged user owns /data so SQLite can write.
+RUN apk add --no-cache ca-certificates \
+    && adduser -D -u 10001 app \
+    && mkdir /data && chown app /data
 
 # Set the working directory
 WORKDIR /app
@@ -62,6 +62,8 @@ EXPOSE 8080
 # back to a plain PID-1 check.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD sh -c 'if [ -n "$HEALTH_ADDR" ]; then wget -qO- "http://127.0.0.1:${HEALTH_ADDR##*:}/healthz" >/dev/null; else kill -0 1; fi'
+
+USER 10001
 
 # Executable
 ENTRYPOINT [ "/app/main" ]

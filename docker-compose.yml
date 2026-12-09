@@ -22,9 +22,14 @@ services:
     volumes:
       - slackmoji-data:/data
     restart: unless-stopped
+    # The image runs as uid 10001 and only writes to /data.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     # Docker's default stop timeout is 10s; the notifier's shutdown
-    # drain can take up to 15s waiting for background emoji.list syncs
-    # to finish. Give it enough room to exit cleanly before SIGKILL.
+    # drain can take up to 15s waiting for queued events and background
+    # emoji.list syncs. Give it enough room to exit cleanly before SIGKILL.
     stop_grace_period: 30s
 
 volumes:

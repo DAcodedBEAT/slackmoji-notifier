@@ -45,9 +45,10 @@ helm install slackmoji-notifier ./chart \
 ```
 
 Credentials go under `secret.*` (they are rendered into a Secret) while
-model settings go under `llm.*`. Helm accepts unknown top-level keys
-silently, so a misplaced `--set openai.apiKey=...` is discarded without
-warning and the pod starts without a key.
+model settings go under `llm.*`. The values schema rejects unknown
+top-level keys, so a misplaced `--set openai.apiKey=...` fails at install
+instead of starting a pod without a key. The container runs as a non-root
+user (uid 10001) with a read-only root filesystem.
 
 ### Run it locally
 
@@ -81,7 +82,7 @@ If you prefer to run Slackmoji Notifier using Docker Compose, follow these steps
     docker-compose up -d
     ```
 
-This will pull the latest pre-built image and run the application in a Docker container. The bot will automatically restart unless stopped.
+This will pull the latest pre-built image and run the application in a Docker container. Copy [`.env.example`](.env.example) to `.env` and fill it in first. The bot will automatically restart unless stopped.
 
 #### Manually building the image
 
@@ -96,21 +97,22 @@ Key configuration options:
 
 - Helm values
     - `slack.channel`: The Slack channel where notifications will be sent
-    - `slack.botToken`: Your Slack Bot Token
-    - `slack.appToken`: Your Slack App Token
+    - `secret.slack.botToken`: Your Slack Bot Token (required)
+    - `secret.slack.appToken`: Your Slack App Token (required)
+    - `secret.createSecret` / `secret.secretName`: Set `createSecret=false` and `secretName` to use a Secret you manage yourself.
     - `llm.provider`: The LLM provider to use (`openai`, `anthropic`, `googleai`, or `ollama`). Defaults to `openai`.
     - `llm.openai.model`: The OpenAI model to use (e.g., `gpt-5-nano`).
     - `llm.openai.maxTokens`: Maximum tokens for OpenAI responses (default: 1024).
-    - `llm.anthropic.model`: The Anthropic model to use (e.g., `claude-3.5-haiku`).
+    - `llm.anthropic.model`: The Anthropic model to use (e.g., `claude-haiku-4-5-20251001`).
     - `llm.anthropic.maxTokens`: Maximum tokens for Anthropic responses (default: 1024).
     - `llm.googleai.model`: The Google AI model to use (e.g., `gemini-2.5-flash-lite`).
     - `llm.googleai.maxTokens`: Maximum tokens for Google AI responses (default: 1024).
     - `llm.ollama.model`: The Ollama model to use (e.g., `llama3.2:1b`).
     - `llm.ollama.baseURL`: The base URL for the Ollama API (e.g., `http://localhost:11434`).
     - `llm.systemPrompt`: Custom system prompt for all LLM providers (optional).
-    - `openai.apiKey`: Your OpenAI API Key
-    - `anthropic.apiKey`: Your Anthropic API Key
-    - `googleai.apiKey`: Your Google AI API Key
+    - `secret.openai.apiKey` / `secret.anthropic.apiKey` / `secret.googleai.apiKey`: API key for the selected provider
+    - `persistence.enabled`: Keep emoji state in SQLite on a PVC (default: false). Uses a Recreate rollout and requires `replicaCount: 1`.
+    - `logFormat`: `json` (default) or `console`
     - `verbose`: Enable verbose logging (default: false)
 - Environment variables
     - `SLACK_CHANNEL`: The Slack channel where notifications will be sent
@@ -124,7 +126,7 @@ Key configuration options:
     - `OPENAI_MAX_TOKENS`: Maximum tokens for OpenAI responses (default: 1024).
     - `OPENAI_BASE_URL`: Override the OpenAI endpoint. Set to point at any OpenAI-compatible provider (Groq, DeepSeek, OpenRouter, Together, vLLM, LM Studio, etc.). Leave unset to use `https://api.openai.com/v1`.
     - `ANTHROPIC_API_KEY`: Your Anthropic API Key
-    - `ANTHROPIC_MODEL`: The Anthropic model to use (e.g., `claude-3.5-haiku`).
+    - `ANTHROPIC_MODEL`: The Anthropic model to use (e.g., `claude-haiku-4-5-20251001`).
     - `ANTHROPIC_MAX_TOKENS`: Maximum tokens for Anthropic responses (default: 1024).
     - `GOOGLEAI_API_KEY`: Your Google AI API Key
     - `GOOGLEAI_MODEL`: The Google AI model to use (e.g., `gemini-2.5-flash-lite`).
@@ -207,7 +209,7 @@ Reconciliation requires the `emoji:read` OAuth scope on the bot token. A missing
 On SIGTERM the bot drains in-flight work before exiting:
 
 - The event dispatcher stops accepting new events.
-- Any in-flight LLM+Slack notification runs to completion under a 30s per-event timeout.
+- Events already acknowledged and queued are still handled (each under a 30s per-event timeout), bounded by a shared 15-second drain; anything left is cancelled.
 - Any in-flight `emoji.list` reconciliation aborts as soon as the shutdown context is cancelled, bounded by a 15-second drain in `cmd/listen`.
 
 For Kubernetes, set `terminationGracePeriodSeconds: 30` (or higher) so the pod isn't SIGKILL'd mid-drain. For Docker/Compose, the shipped `docker-compose.yml` sets `stop_grace_period: 30s`.
@@ -303,4 +305,4 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License.
